@@ -1,5 +1,6 @@
-// hwinfo360: the console's board, CPU, GPU, RAM and DVD drive as the kernel reports them, and how fast RAM reads back,
-// shown on screen and written to the log until Back is pressed. README.md says where each value comes from.
+// hwinfo360: the console's board, CPU, GPU, RAM and DVD drive as the kernel reports them, shown on screen and written
+// to the log. X opens the RAM test (ramtest.c), and B or Back ends the title. README.md says where each value comes
+// from.
 
 #include <assert.h>
 #include <stdarg.h>
@@ -10,6 +11,7 @@
 #include <string.h>
 
 #include "cpu.h"
+#include "hwinfo.h"
 #include "xsdk/gpu.h"
 #include "xsdk/kernel.h"
 #include "xsdk/log.h"
@@ -46,8 +48,6 @@ extern const XBOX_HARDWARE_INFO *const XboxHardwareInfo;
 // its result with lhbrx).
 void HalReadWritePCISpace(uint32_t bus, uint32_t device, uint32_t function, uint32_t offset, void *buffer,
 	uint32_t bytes, uint32_t write);
-// Kernel 17559's copies of GPU registers 0x1C and 0x20, made at boot (0x80069DF0).
-void HalGetMemoryInformation(uint32_t *config, uint32_t *summary);
 
 enum {
 	BUFFERS = 2,
@@ -56,14 +56,7 @@ enum {
 	BEGIN_TIMEOUT_MS = 5000,
 	FULL_WIDTH = 1280,
 	LINE_GAP_PIXELS = 8,
-	TITLE_SCALE = 3,
-	BODY_SCALE = 2,
-	LINES = 16,
-	LINE_BYTES = 128,
 	CLEAR_ARGB = 0xFF101C2C,
-	WHITE_ARGB = 0xFFFFFFFF,
-	GREY_ARGB = 0xFFA8B0B8,
-	BAD_ARGB = 0xFFFF7070,
 };
 
 // Board codes: the top 4 bits of XboxHardwareInfo->flags (17559 VdDetectSystemType, 0x8015EBF0-0x8015ED10).
@@ -231,28 +224,17 @@ enum {
 
 static const char DVD_DEVICE[] = "\\Device\\CdRom0";
 
-typedef struct {
-	char text[LINES][LINE_BYTES];
-	uint32_t scale[LINES];
-	uint32_t argb[LINES];
-	uint32_t count;
-} Screen;
+uint32_t passed_count;
+uint32_t failed_count;
 
-static uint32_t passed_count;
-static uint32_t failed_count;
-
-static void check(const char *name, bool passed)
+void check(const char *name, bool passed)
 {
 	xsdk_log_write("%s: hwinfo360: %s", passed ? "PASS" : "FAIL", name);
 	passed_count += passed;
 	failed_count += !passed;
 }
 
-static void add_line(Screen *screen, uint32_t scale, uint32_t argb, const char *format, ...)
-	__attribute__((format(printf, 4, 5)));
-
-// Queues a line for the screen, and writes it to the log as well.
-static void add_line(Screen *screen, uint32_t scale, uint32_t argb, const char *format, ...)
+void add_line(Screen *screen, uint32_t scale, uint32_t argb, const char *format, ...)
 {
 	assert(screen->count < LINES);
 	char *const line = screen->text[screen->count];
@@ -267,9 +249,7 @@ static void add_line(Screen *screen, uint32_t scale, uint32_t argb, const char *
 		xsdk_log_write("hwinfo360: %s", line);
 }
 
-static void append(char *text, size_t bytes, const char *format, ...) __attribute__((format(printf, 3, 4)));
-
-static void append(char *text, size_t bytes, const char *format, ...)
+void append(char *text, size_t bytes, const char *format, ...)
 {
 	const size_t used = strlen(text);
 	va_list arguments;
@@ -567,155 +547,6 @@ static void describe_dvd(Screen *screen)
 		(reply[0] & INQUIRY_DEVICE_TYPE_MASK) == DEVICE_TYPE_CD_DVD);
 }
 
-// The RAM test: a 4 KB page, and 64 KB in one 64 KB page, each written, pushed out of the caches to RAM, and read
-// back, RAM_TEST_RUNS times each. The screen shows the median times.
-enum {
-	RAM_TEST_RUNS = 15,
-	NANOSECONDS_PER_SECOND = 1000000000,
-	NANOSECONDS_PER_MICROSECOND = 1000,
-	// Times under this show in nanoseconds, longer ones in microseconds.
-	NANOSECONDS_SHOWN_MAX = 10000,
-	BYTES_PER_MB = 1000000,
-};
-
-typedef struct {
-	const char *name;
-	uint32_t bytes;
-	uint32_t protect;
-} RamTest;
-
-// MEM_LARGE_PAGES asks MmAllocatePhysicalMemoryEx for 64 KB pages (xsdk:include/xsdk/kernel.h).
-static const RamTest ram_tests[] = {
-	{ "4KB", 4096, PAGE_READWRITE },
-	{ "64KB", 65536, PAGE_READWRITE | MEM_LARGE_PAGES },
-};
-
-// A different word at each address, so that a stuck or swapped address line reads back wrong. Multiplying by an odd
-// number never maps two indexes to one word.
-static uint32_t pattern(uint32_t index)
-{
-	return index * 0x9E3779B9u ^ 0xA5A5A5A5u;
-}
-
-// Ticks to read every word, waiting for the last. The words are summed into *sum so that every load has to happen.
-static uint32_t read_all_ticks(const uint32_t *words, uint32_t count, uint32_t *sum)
-{
-	const uint32_t start = time_base();
-	uint32_t sums[4] = { 0 };
-	for (uint32_t i = 0; i < count; i += 4) {
-		sums[0] += words[i];
-		sums[1] += words[i + 1];
-		sums[2] += words[i + 2];
-		sums[3] += words[i + 3];
-	}
-	*sum = sums[0] + sums[1] + sums[2] + sums[3];
-	wait_for_load(*sum);
-	return time_base() - start;
-}
-
-// Sorts the values, which are few, and returns the middle one.
-static uint32_t median(uint32_t *values, uint32_t count)
-{
-	for (uint32_t i = 1; i < count; i++)
-		for (uint32_t j = i; j > 0 && values[j - 1] > values[j]; j--) {
-			const uint32_t value = values[j];
-			values[j] = values[j - 1];
-			values[j - 1] = value;
-		}
-	return values[count / 2];
-}
-
-static uint32_t ticks_to_ns(uint32_t ticks)
-{
-	return (uint32_t)((uint64_t)ticks * NANOSECONDS_PER_SECOND / TIME_BASE_HZ);
-}
-
-// "160ns", or "98.4us" from NANOSECONDS_SHOWN_MAX up.
-static void describe_time(char *text, size_t bytes, uint32_t ns)
-{
-	if (ns < NANOSECONDS_SHOWN_MAX)
-		(void)snprintf(text, bytes, "%uns", (unsigned)ns);
-	else
-		(void)snprintf(text, bytes, "%u.%uus", (unsigned)(ns / NANOSECONDS_PER_MICROSECOND),
-			(unsigned)(ns % NANOSECONDS_PER_MICROSECOND / 100));
-}
-
-// Runs one of ram_tests; returns whether every read gave back what was written.
-static bool run_ram_test(Screen *screen, const RamTest *test, const char *label)
-{
-	char name[64];
-	(void)snprintf(name, sizeof name, "the RAM test's %s read back what it wrote, every run", test->name);
-	uint32_t *const words = MmAllocatePhysicalMemoryEx(0, test->bytes, test->protect, 0, UINT32_MAX, test->bytes);
-	if (!words) {
-		xsdk_log_write("hwinfo360: MmAllocatePhysicalMemoryEx(%u bytes) failed", (unsigned)test->bytes);
-		add_line(screen, BODY_SCALE, BAD_ARGB, "%s %-4s no memory for it", label, test->name);
-		check(name, false);
-		return false;
-	}
-	const uint32_t count = test->bytes / sizeof *words;
-	uint32_t expected_sum = 0;
-	for (uint32_t i = 0; i < count; i++) {
-		words[i] = pattern(i);
-		expected_sum += pattern(i);
-	}
-	uint32_t reads[RAM_TEST_RUNS];
-	uint32_t latencies[RAM_TEST_RUNS];
-	uint32_t wrong_sums = 0;
-	for (uint32_t run = 0; run < RAM_TEST_RUNS; run++) {
-		flush_from_cache(words, test->bytes);
-		latencies[run] = load_ticks(words);
-		flush_from_cache(words, test->bytes);
-		uint32_t sum = 0;
-		reads[run] = read_all_ticks(words, count, &sum);
-		wrong_sums += sum != expected_sum;
-	}
-	// The last read brought every line in from RAM, so this compares what RAM gave back.
-	uint32_t wrong_words = 0;
-	for (uint32_t i = 0; i < count; i++)
-		wrong_words += words[i] != pattern(i);
-	// The same load again, from the cache: what the timing itself costs.
-	const uint32_t cached_ticks = load_ticks(words);
-	const uint32_t physical = MmGetPhysicalAddress(words);
-	MmFreePhysicalMemory(0, words);
-
-	const uint32_t read_ticks = median(reads, RAM_TEST_RUNS);
-	const uint32_t latency_ticks = median(latencies, RAM_TEST_RUNS);
-	xsdk_log_write("hwinfo360: RAM test %s at physical %08X: read %u ticks (%u-%u), latency %u ticks (%u-%u), cached "
-				   "load %u ticks, %u wrong words, %u of %u runs summed wrong",
-		test->name, (unsigned)physical, (unsigned)read_ticks, (unsigned)reads[0], (unsigned)reads[RAM_TEST_RUNS - 1],
-		(unsigned)latency_ticks, (unsigned)latencies[0], (unsigned)latencies[RAM_TEST_RUNS - 1], (unsigned)cached_ticks,
-		(unsigned)wrong_words, (unsigned)wrong_sums, (unsigned)RAM_TEST_RUNS);
-
-	const uint32_t read_ns = ticks_to_ns(read_ticks);
-	char read_time[16];
-	char latency_time[16];
-	char rate[16] = "-";
-	describe_time(read_time, sizeof read_time, read_ns);
-	describe_time(latency_time, sizeof latency_time, ticks_to_ns(latency_ticks));
-	if (read_ns)
-		(void)snprintf(rate, sizeof rate, "%u",
-			(unsigned)((uint64_t)test->bytes * NANOSECONDS_PER_SECOND / BYTES_PER_MB / read_ns));
-	const bool right = wrong_words == 0 && wrong_sums == 0;
-	char wrong[32] = "";
-	if (wrong_words)
-		(void)snprintf(wrong, sizeof wrong, ", %u word%s wrong", (unsigned)wrong_words, wrong_words == 1 ? "" : "s");
-	else if (wrong_sums)
-		(void)snprintf(wrong, sizeof wrong, ", %u run%s read wrong", (unsigned)wrong_sums, wrong_sums == 1 ? "" : "s");
-	add_line(screen, BODY_SCALE, right ? WHITE_ARGB : BAD_ARGB, "%s %-4s read %s (%sMB/s), latency %s%s", label,
-		test->name, read_time, rate, latency_time, wrong);
-	check(name, right);
-	return right;
-}
-
-static void test_ram(Screen *screen)
-{
-	bool right = true;
-	for (size_t i = 0; i < sizeof ram_tests / sizeof ram_tests[0]; i++)
-		right = run_ram_test(screen, &ram_tests[i], i == 0 ? "RAM test:" : "         ") && right;
-	if (right)
-		add_line(screen, BODY_SCALE, WHITE_ARGB, "          Data read back right");
-}
-
 // The line's scale at the display's width, made smaller until every line of that scale fits.
 static uint32_t fitted_scale(const Screen *screen, uint32_t scale, uint32_t width, uint32_t room)
 {
@@ -737,36 +568,84 @@ static uint32_t fitted_scale(const Screen *screen, uint32_t scale, uint32_t widt
 	return fitted;
 }
 
-// Text scaled to the display, which is 640 wide on an interlaced output (xsdk:docs/GUIDE.md, "A title's life").
+// Text scaled to the display, which is 640 wide on an interlaced output (xsdk:docs/GUIDE.md, "A title's life"). The
+// gaps between lines shrink if the lines wouldn't fit the height otherwise.
 static void draw(const Screen *screen, uint32_t address, uint32_t width, uint32_t height)
 {
 	xsdk_gpu_set_target(width, height);
 	const int32_t margin = (int32_t)(width / 20);
 	const uint32_t room = width - 2 * (uint32_t)margin;
-	int32_t y = margin;
+	const uint32_t top = height / 20;
+	uint32_t scales[LINES];
+	uint32_t tall = 0;
 	for (uint32_t i = 0; i < screen->count; i++) {
-		const uint32_t scale = fitted_scale(screen, screen->scale[i], width, room);
-		xsdk_text_draw(margin, y, scale, screen->argb[i], screen->text[i]);
-		y += (int32_t)(scale * XSDK_TEXT_CELL_HEIGHT + LINE_GAP_PIXELS);
+		scales[i] = fitted_scale(screen, screen->scale[i], width, room);
+		tall += scales[i] * XSDK_TEXT_CELL_HEIGHT;
+	}
+	uint32_t gap = LINE_GAP_PIXELS;
+	const uint32_t space = height - 2 * top;
+	if (screen->count > 1 && tall + gap * (screen->count - 1) > space)
+		gap = tall < space ? (space - tall) / (screen->count - 1) : 0;
+	int32_t y = (int32_t)top;
+	for (uint32_t i = 0; i < screen->count; i++) {
+		xsdk_text_draw(margin, y, scales[i], screen->argb[i], screen->text[i]);
+		y += (int32_t)(scales[i] * XSDK_TEXT_CELL_HEIGHT + gap);
 	}
 	// The resolve copies eDRAM into the front buffer, then clears eDRAM for the next frame.
 	xsdk_gpu_resolve(address, width, height, CLEAR_ARGB);
 }
 
-static void run(const Screen *screen, uint32_t width, uint32_t height)
+// Draws the screen into the next frame; false if no frame came.
+static bool present(const Screen *screen, uint32_t width, uint32_t height)
 {
+	uint32_t address;
+	const NTSTATUS status = xsdk_present_begin(&address, BEGIN_TIMEOUT_MS);
+	if (!NT_SUCCESS(status)) {
+		xsdk_log_write("hwinfo360: xsdk_present_begin failed: 0x%08X", (unsigned)status);
+		return false;
+	}
+	draw(screen, address, width, height);
+	xsdk_present_end();
+	return true;
+}
+
+// The two screens. B and Back go back on both, as the dashboard's convention has it: on the information screen they
+// end the title, and X runs the RAM test; on the RAM test's they return to the information screen, and A runs the
+// test again. A button counts once, when it goes down.
+static void run(const Screen *info, uint32_t width, uint32_t height)
+{
+	static Screen ram;
+	static Screen running;
+	const Screen *shown = info;
+	uint32_t runs = 0;
+	uint32_t held = 0;
 	for (;;) {
 		INPUT_STATE input = { 0 };
-		if (XamInputGetState(0, 0, &input) == ERROR_SUCCESS && input.gamepad.buttons & INPUT_GAMEPAD_BACK)
-			return;
-		uint32_t address;
-		const NTSTATUS status = xsdk_present_begin(&address, BEGIN_TIMEOUT_MS);
-		if (!NT_SUCCESS(status)) {
-			xsdk_log_write("hwinfo360: xsdk_present_begin failed: 0x%08X", (unsigned)status);
-			return;
+		const uint32_t buttons = XamInputGetState(0, 0, &input) == ERROR_SUCCESS ? input.gamepad.buttons : 0;
+		const uint32_t pressed = buttons & ~held;
+		held = buttons;
+		bool test = false;
+		if (shown == info) {
+			if (pressed & (INPUT_GAMEPAD_B | INPUT_GAMEPAD_BACK))
+				return;
+			test = pressed & INPUT_GAMEPAD_X;
+		} else if (pressed & (INPUT_GAMEPAD_B | INPUT_GAMEPAD_BACK)) {
+			shown = info;
+		} else {
+			test = pressed & INPUT_GAMEPAD_A;
 		}
-		draw(screen, address, width, height);
-		xsdk_present_end();
+		if (test) {
+			runs++;
+			running.count = 0;
+			add_line(&running, TITLE_SCALE, WHITE_ARGB, "RAM test");
+			add_line(&running, BODY_SCALE, WHITE_ARGB, "Running the test (run %u)...", (unsigned)runs);
+			if (!present(&running, width, height))
+				return;
+			ram_test(&ram, runs);
+			shown = &ram;
+		}
+		if (!present(shown, width, height))
+			return;
 	}
 }
 
@@ -790,7 +669,8 @@ static int show(const Screen *screen)
 		xsdk_log_write("hwinfo360: xsdk_text_open failed: 0x%08X", (unsigned)status);
 		return 1;
 	}
-	xsdk_log_write("hwinfo360: the display is %ux%u; press Back to end", (unsigned)width, (unsigned)height);
+	xsdk_log_write("hwinfo360: the display is %ux%u; press X for the RAM test, B or Back to end", (unsigned)width,
+		(unsigned)height);
 	run(screen, width, height);
 	xsdk_present_close();
 	xsdk_text_close();
@@ -810,8 +690,8 @@ int main(void)
 	describe_gpu(&screen, board);
 	describe_ram(&screen, board);
 	describe_dvd(&screen);
-	test_ram(&screen);
-	add_line(&screen, 1, GREY_ARGB, "Press Back to exit.");
+	add_line(&screen, BODY_SCALE, WHITE_ARGB, "%s", "");
+	add_line(&screen, SMALL_SCALE, GREY_ARGB, "Press X for a RAM test, B or Back to exit.");
 	xsdk_log_write("checks: %u passed, %u failed", (unsigned)passed_count, (unsigned)failed_count);
 	return show(&screen);
 }
