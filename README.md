@@ -2,13 +2,14 @@
 
 A tool to print information about the hardware in an Xbox 360, with a second screen that reads the memory
 controller's settings and times RAM. It's an [xsdk](https://github.com/xenosworks/xsdk) title for RGH consoles: it asks
-the running kernel (17559) what it knows, draws it on screen, and writes it to `hwinfo360.log` beside the `.xex`. X
-opens the RAM test, and B or Back exits.
+the running kernel (17559) what it knows, reads the bootloaders' headers from the flash, draws it on screen, and writes
+it to `hwinfo360.log` beside the `.xex`. X opens the RAM test, and B or Back exits.
 
 ```
 Hwinfo360
 
 Board: Winchester
+CB_A: 9188, CB_B: 16128
 CPU: Oban (0x710A00)
 GPU: Oban (0x5851)
 RAM: 512MB 4x128MB K4J10324KG-HC14
@@ -45,7 +46,7 @@ That makes `build/hwinfo360.xex`. Copy it to the console over FTP and launch it 
 
 ## Where each line comes from
 
-Worked out from IDA databases of kernel 17559 and the decrypted CB_Bs xeBuild ships, with the hwinit script
+Worked out from IDA databases of kernel 17559 and the decrypted CBs and SCs xeBuild ships, with the hwinit script
 disassembled by `hwinit_dis.py`. Addresses are 17559's.
 
 The title imports three exports that xsdk's import table doesn't list, through xsdk's own `tools/gen_imports.py` and
@@ -72,6 +73,57 @@ The names are DashLaunch's (`xkelib/kernel/console_type.h`). The kernel can't te
 Waitsburg or Stingray, or Winchester from Barracuda, so neither can the title. Code 8 has no name there; the title
 shows it as "unknown (code 8)". As the kernel picks it by Corona's GPU and PCI bridge, the title looks its RAM up as
 Corona's.
+
+### Bootloaders
+
+The title opens `\Device\Flash` for reading (`NtCreateFile` with `FILE_OPEN`, which `SfcxFsdCreate` takes for the
+device as a whole, `0x80092510`-`0x80092580`) and reads 16-byte headers, as DashLaunch's `Nand::enumImageType` does
+(`usvr/nand.cpp`; the layouts are `xkelib/kernel/keNand.h`'s `BLDR_FLASH` and `BLDR_HEADER`). The flash header at 0
+gives the first bootloader's offset at byte 8. Each bootloader's header gives its magic, build, QFE, flags, entry and
+size; the next bootloader starts where it ends, rounded up to 16 bytes. The headers are plaintext and the code after
+them encrypted, so the builds are all a title can read. The title follows them while they are CBs (`0x4342`), SBs
+(`0x5342`) or SCs (`0x5343`), and stops at the first that isn't, the CD or SD that loads the kernel:
+
+| Bootloaders | Image | Line |
+|---|---|---|
+| CB | single CB | `CB: <build>` |
+| CB, CB | split CB | `CB_A: <build>, CB_B: <build>` |
+| CB, CB, CB | RGH3 | `CB_A: <build>, CB_X: <build>, CB_B: <build>` |
+| SB, SC | devkit | `SB: <build>, SC: <build>` |
+| CB, SB, SC | XDKBuild | `CB_A: <build>, SB: <build>, SC: <build>` |
+| CB, CB, SB, SC | RGH3 XDKBuild | `CB_A: <build>, CB_X: <build>, SB: <build>, SC: <build>` |
+
+Anything else is a red line with each bootloader's kind and build, and a failed check. The log has every header.
+
+The last of them runs hwinit, the script that sets the RAM up. Single CBs, CB_Bs and SCs carry one; the CB_A
+(10918), CB_X (15432) and SBs (10375, 14352) read for this title don't. Retail boards' hwinit differs by build, so the
+title looks the last bootloader's build up among those read, and the RAM line takes the place and table its hwinit
+leaves the vendor in (see RAM, below):
+
+| Bootloader | Memory summary | `0x14` for Qimonda | Chosen only when PCI device 1's revision isn't 0 |
+|---|---|---|---|
+| CB 1888, 1940-1942 | no | `0xB8` | yes |
+| CB 1897, 1902 | no | `0x08` | yes |
+| CB 1903, 1920-1923, 1925-1928 | no | `0x0A` | yes |
+| CB 4540, 4559-4562, 4571, 4572 | no | `0x0A` | no |
+| CB 4558, 4569, 4574-4580, 5761, 5766 | no | `0x0A` for revision 0, `0x09` for others | no |
+| CB 5770-5774, 6712, 6723, 6750-6754, 7373, 7375, 7377, 7378, 8192, 9188, 9230, 9231, 13121, 13180-13182, 16128 | yes | — | — |
+| SC 12625, 16547, 17489 | yes | — | — |
+
+Falcon's first CBs, 5761 and 5766, make no summary: theirs is the hwinit of Zephyr's 4558 family.
+
+On a devkit or XDKBuild image the SC carries hwinit, and one SC build carries a different script for each board
+family. xeBuild has SC 17489 for Xenon (`0x6750` bytes), for Zephyr, Falcon and Jasper (`0x6540`, "phat") and for
+Trinity and Corona (`0x5BF0`, "slim"), and 16547 phat and slim, and 12625 slim. Copies of one build for one family
+differ only in the 16 bytes after the header, and 16547's slim script differs from 17489's only in the version it
+prints. Every one of them writes the summary as the retail CB_Bs of its day do: `0x00356CA9` with `0x02000000` to
+`0x1C`, then the vendor and revision in `0x20` (17489 Xenon `@1972` and `@1987`, phat `@18F0` and `@1905`, slim
+`@09BC` and `@09D1`; 12625 `@05FB` and `@0610`). They take the vendor IDs CB_B 5772 takes, 1, 2 and 6, and 16547's
+and 17489's slim scripts 8 as well, as 16128 does. So an SC's build doesn't need to say which script it was: whatever
+the board, it leaves a summary.
+
+A build not read could be any of the above: the title takes the summary if there is one, and on a Xenon or Zephyr
+reads `0x14` with every family's values.
 
 ### CPU
 
@@ -104,18 +156,71 @@ The PCI device ID of bus 0, device 2, read with `HalReadWritePCISpace` as `VdDet
 ### RAM
 
 - **Size:** `MmQueryStatistics`' count of physical pages.
-- **Vendor and revision:** `HalGetMemoryInformation` (`0x80069DF0`) returns the kernel's boot-time copies of GPU
-  registers `0x1C` and `0x20` (`HalpCaptureMemoryInitializeState`, `0x80069D00`). CB_B's hwinit gets the vendor by
-  sending each GDDR3 chip an EMRS with the vendor-ID bit set (`0x0620C48D` into the memory controller's command
-  register) and reading back what the chips drive. The chips it reads must agree. It then packs the result into register
-  `0x20`: bits 8-11 the vendor ID, bits 12-15 the revision, and in bits 0-2 flags it uses to set up the memory
-  controller (CB_B 16128 hwinit `@0150`-`@0236` and `@090B`-`@0924`). The flags mean different things in different
-  CB_Bs, so the title only logs them. Vendor IDs are JEDEC's GDDR3 codes as AMD's `atombios.h` lists them: 1 Samsung,
-  2 Qimonda, 3 Elpida, 6 Hynix, 8 Winbond.
-- **Chips and part:** nothing the kernel keeps says which part, or how big the chips are. The title takes the vendor's
+- **Chips:** the size above over the part's, rounded to the nearest chip as the count can come up a little short, and
+  only ever 4 or 8: 4x64MB on 256 MB, 8x64MB or 4x128MB on 512 MB, 8x128MB on a 1 GB development kit. A part size
+  that gives neither is left out; when none gives either, or there's no size, it shows `Unknown Chip Config`.
+- **Vendor and revision:** CB_B's hwinit gets the vendor by sending each GDDR3 chip an EMRS with the vendor-ID bit
+  set (`0x0620C48D` into the memory controller's command register) and reading back what the chips drive. The chips it
+  reads must agree. Vendor IDs are JEDEC's GDDR3 codes as AMD's `atombios.h` lists them: 1 Samsung, 2 Qimonda,
+  3 Elpida, 6 Hynix, 8 Winbond. Where hwinit leaves the result depends on the CB_B, not the board, so the title looks
+  in two places, newest first:
+  1. **The summary, from Falcon's CB_Bs on.** `HalGetMemoryInformation` (`0x80069DF0`) returns the kernel's boot-time
+     copies of GPU registers `0x1C` and `0x20` (`HalpCaptureMemoryInitializeState`, `0x80069D00`). These CB_Bs end by
+     writing `0x00356CA9` with a flag in the top byte to `0x1C` (5772 `@1591`, 6752 `@159F`, 16128 `@090F`), and in
+     `0x20` bits 8-11 the vendor ID, bits 12-15 the revision, and in bits 0-2 flags they set the memory controller up
+     by (16128 `@0150`-`@0236` and `@090B`-`@0924`). The flags mean different things in different CB_Bs, so the title
+     only logs them. The title takes the summary when `0x1C` has that signature and `0x20` names a vendor.
+  2. **The extended mode register, from Xenon's and Zephyr's CBs.** These make no summary: they leave training
+     results in `0x1C` and `0x20` (1942 `@09A4`, 4569 `@0F85`, `@09B1`). They do pick one setting by the vendor: the
+     extended mode register they send the chips. They keep a copy of it in GPU register `0x14` (1942 `@02D0`, 1928
+     `@0E9D`, 4569 `@062A`), which nothing in the kernel writes afterwards. Its low byte, leaving out bit 2, which
+     follows register `0x2A4`, is, by the CB's family (see Bootloaders, above):
+
+     | Low byte | Xenon's 1897, 1902 | 1903-1928 | 1888, 1940-1942 | Zephyr's 4540 family | 4558 family |
+     |---|---|---|---|---|---|
+     | `0x08` | Qimonda | — | — | — | — |
+     | `0x0A` | — | Qimonda | — | Qimonda | Qimonda revision 0 |
+     | `0xB8` | — | — | Qimonda | — | — |
+     | `0xB9` | Hynix | Hynix | Hynix | Hynix | Hynix |
+     | `0x09` | any other vendor | any other vendor | any other vendor | any other vendor | any other vendor, and Qimonda's other revisions |
+
+     So the title names every part the board shipped with that the value allows: on a Zephyr, `0x09` gives
+     `K4J52324QE-BC14` from a 4540-family CB and `K4J52324QE-BC14 / HYB18H512321BF-14` from a 4558-family one, and
+     `0x0A` from a 4558-family CB gives `HYB18H512322AF-13`, revision 0. Xenon's CBs choose by vendor only when PCI
+     device 1's revision isn't 0, and leave `0xB9` otherwise: they read it at `0xD0008008` (1942 `@02BE`), which is
+     bus 0, device 1, function 0 to 17559's `HalReadWritePCISpace` (`0x8006A564`-`0x8006A584`). The title reads that
+     revision with the same import, and doesn't take `0xB9` from a Xenon CB when it's 0. The title reads `0x14` when
+     the bootloader's hwinit is one of these, or, its build not read, on a Xenon or Zephyr, with every column's values.
+     Where the CB chose by vendor alone, the line says `Revision: not recorded`, and the log's revision check is left
+     out. A value the CB doesn't send is a failed check, and the line is red, with the value under it.
+
+     On the user's Zephyr, `0x14` read `0x0D802006`: `0x0620800D` with its bytes reversed. hwinit stores registers in
+     the order the kernel reads them, as `0x20` shows: 4569 `@09A4`-`@09B1` make `0x0003002D`, the count from `0x24`
+     with the iteration from `0x28`, and `HalGetMemoryInformation` gives that. Nothing in the kernel writes `0x14`, so
+     something else stored it again, reversed; what isn't known. The title takes the value in either order, and the
+     log says which.
+
+  Register `0x14` is the information screen's only direct register read, and the log names it just before. A Xenon
+  or Zephyr running a newer CB_B or an SC leaves a summary, which the title uses. Finding no summary where the
+  bootloader's hwinit writes one, or, its build not read, on a later board, is a failed check, and the line is red,
+  with what `HalGetMemoryInformation` gave under it.
+
+  Zephyr's CBs (4540-4580, single-stage and CB_B alike) also keep the vendor in bits 0-3 of GPU register `0x15EC`
+  and the revision in bits 4-7 (4569 `@0421`-`@0446`), and the later CB_Bs build their summary from it. The title
+  doesn't use it: `0x15E0`-`0x15FC` are the GPU's eight scratch registers, `SCRATCH_REG0`-`7` (dword indices
+  `0x578`-`0x57F`), and xam's D3D writes them through the command processor. In 17559's xam,
+  `FinishExecutingLowPriSubmission` (`0x81851378`) sets `SCRATCH_REG3`, which is `0x15EC`, to 0 after every
+  low-priority submission, and `ExecuteLowPriCommandBuffer` (`0x81851A2C`) sets it to the submission's own value. So
+  by the time a title runs, the record is gone, and what's left could pass for a vendor. xam doesn't call
+  `HalGetMemoryInformation` either, and does nothing with the RAM by board.
+
+  The kernel itself never tells the RAM apart. Nothing in 17559 calls `HalGetMemoryInformation`, nothing reads its
+  boot-time copies of `0x10`-`0x2C` but that function, and nothing reads or writes the memory controller's channel
+  registers: hwinit sets the RAM up, and the kernel leaves it as it is.
+- **Chips and part:** nothing hwinit leaves says which part, or how big the chips are. The title takes the vendor's
   parts that the board the kernel reports shipped with, then keeps the ones that can report the chips' revision. If
   none can, it keeps them all, and the log's revision check fails. Where more than one part is left, it shows all of
-  them, as `W641GG2[J/K]B-14`.
+  them, as `W641GG2[J/K]B-14`. With no vendor at all, it gives the chip size if all the board's parts share one.
 
 What each board shipped with, from the user. Tonasket uses Jasper's CB_B and only the 4x128MB parts. Waitsburg and
 Stingray use Corona's 13121 or 13182, and Barracuda uses Winchester's 16128.
@@ -186,7 +291,7 @@ indexes in it. Nothing public describes these registers' fields, so the log has 
 
 | Registers | What hwinit does with them |
 |---|---|
-| `0x10`, `0x14` | Keeps copies of the last two mode-register values it sent the RAM (@03A9, @03A5) |
+| `0x10`, `0x14` | Keeps copies of the last two mode-register values it sent the RAM (@03A9, @03A5). On Xenon's and Zephyr's CBs, `0x14` is the only trace of the vendor (see RAM, above) |
 | `0x1C`, `0x20` | The values `HalGetMemoryInformation` hands back the kernel's copies of; a check compares them |
 | `0x24` | Its error code. It clears it to 0 (@08E9) and writes codes ending in `9A` when a step fails: `0x0010109A` when it doesn't know the RAM's vendor or revision, `0x0011119A` to `0x0016169A` for others. The log calls 0 no error |
 | `0x2C` | A byte the SMC gives it (command `0x12`, @005D). Bits 4-6 pick PLL `0x248`'s value from an 8-entry table (@00AA), and bits 0-3 PLL `0x28C`'s from a 16-entry one (@02E6) |
@@ -196,8 +301,7 @@ indexes in it. Nothing public describes these registers' fields, so the log has 
 | `0x1A4`, `0x208`, `0x288`, `0x2A4`, `0x2800`, `0x2804` | Others it sets memory up with |
 | `0x2004`-`0x20C8`, `0x2104`-`0x21C8` | The memory controller's two channels; it writes each setting to both. The log has each channel's 13 it gives set values (`0x04`-`0x28`, `0x6C`, `0x94`, `0xC8`) and 10 it works out by training (`0x80`-`0xA4`, `0xC0`, `0xC4`) |
 
-The title never reads a channel's command (`0x00`), mode-register (`0x2C`) or data (`0x30`, `0x34`) registers, nor
-`0x15E0`-`0x15F0`, which hwinit uses as a lock.
+The title never reads a channel's command (`0x00`), mode-register (`0x2C`) or data (`0x30`, `0x34`) registers.
 
 CB_B 16128 ends by writing these to both channels (@0381-@039B), so a console that booted it should have them:
 
@@ -251,15 +355,20 @@ What the numbers don't separate out:
 
 ## The log
 
-The log has every value the title read: the hardware flags, the PCI header, the two memory values, and the lines
-on screen. The information screen makes ten checks, each a PASS or FAIL line:
+The log has every value the title read: the hardware flags, the flash's and bootloaders' headers, the PCI header, the
+two memory values, and the lines on screen. The information screen makes up to eleven checks, each a PASS or FAIL
+line:
 
 - the board code is one 17559 sets;
+- the bootloaders are laid out as one of the six images;
 - the PVR is in the CPU table;
 - the GPU's PCI vendor is Microsoft's, its device is in the GPU table, and it's the GPU the kernel picked the board by;
-- `MmQueryStatistics` counts 512 MB;
-- the memory summary has only bits hwinit sets;
-- a part in the table is the vendor's on this board, and the chips' revision is one the table gives it;
+- if there's a memory summary, the bootloader's hwinit writes one (or its build wasn't read), and it has only bits
+  hwinit sets and names a vendor; if there's none, the bootloader's hwinit writes none (or, its build not read, the
+  board is a Xenon or Zephyr);
+- if the title read `0x14`, it holds a value the bootloader's hwinit sends;
+- once hwinit's summary or extended mode register names the vendor, a part in the table is the vendor's on this
+  board, and, unless hwinit kept no revision, the chips' revision is one the table gives it;
 - the DVD drive answered INQUIRY as a CD/DVD device.
 
 Each run of the RAM test logs the memory controller's and clocks' registers, its screen, each block's times in

@@ -40,6 +40,10 @@ void append(char *text, size_t bytes, const char *format, ...) __attribute__((fo
 // before it's read.
 void ram_test(Screen *screen, uint32_t run);
 
+// One GPU register, read as the kernel reads them (ramtest.c). With announce, the log names the register first: if the
+// read traps and ends the title, the log's last line says which one.
+uint32_t read_gpu_register(uint32_t offset, bool announce);
+
 // Kernel 17559's copies of GPU registers 0x1C and 0x20, made at boot (0x80069DF0).
 void HalGetMemoryInformation(uint32_t *config, uint32_t *summary);
 

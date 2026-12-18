@@ -64,18 +64,16 @@ enum {
 
 static bool announce_reads;
 
-// One GPU register. On the first run the log names each register before it's read: if a read traps and ends the
-// title, the log's last line says which one.
-static __attribute__((noinline)) uint32_t read_gpu_register(uint32_t offset)
+__attribute__((noinline)) uint32_t read_gpu_register(uint32_t offset, bool announce)
 {
-	if (announce_reads)
+	if (announce)
 		xsdk_log_write("hwinfo360: reading GPU register 0x%04X", (unsigned)offset);
 	return read_register(GPU_REGISTERS + offset);
 }
 
 static uint32_t channel_register(uint32_t channel, uint32_t offset)
 {
-	return read_gpu_register(CHANNEL_REGISTERS + channel * CHANNEL_STRIDE + offset);
+	return read_gpu_register(CHANNEL_REGISTERS + channel * CHANNEL_STRIDE + offset, announce_reads);
 }
 
 // Reads the memory controller's and clocks' registers, and writes them to the log.
@@ -84,18 +82,18 @@ static void log_registers(bool announce)
 	announce_reads = announce;
 	uint32_t boot[COUNT(boot_registers)];
 	for (size_t i = 0; i < COUNT(boot_registers); i++)
-		boot[i] = read_gpu_register(boot_registers[i]);
+		boot[i] = read_gpu_register(boot_registers[i], announce);
 	uint32_t kernel[COUNT(kernel_registers)];
 	for (size_t i = 0; i < COUNT(kernel_registers); i++)
-		kernel[i] = read_gpu_register(kernel_registers[i]);
+		kernel[i] = read_gpu_register(kernel_registers[i], announce);
 	uint32_t pll[COUNT(plls)][2];
 	for (size_t i = 0; i < COUNT(plls); i++) {
-		pll[i][0] = read_gpu_register(plls[i].control);
-		pll[i][1] = read_gpu_register(plls[i].divider);
+		pll[i][0] = read_gpu_register(plls[i].control, announce);
+		pll[i][1] = read_gpu_register(plls[i].divider, announce);
 	}
 	uint32_t control[COUNT(control_registers)];
 	for (size_t i = 0; i < COUNT(control_registers); i++)
-		control[i] = read_gpu_register(control_registers[i]);
+		control[i] = read_gpu_register(control_registers[i], announce);
 	uint32_t settings[CHANNELS][COUNT(channel_settings)];
 	uint32_t trained[CHANNELS][COUNT(channel_trained)];
 	for (uint32_t channel = 0; channel < CHANNELS; channel++) {
