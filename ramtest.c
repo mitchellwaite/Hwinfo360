@@ -1,6 +1,7 @@
-// ramtest.c: hwinfo360's second screen. It logs the memory controller's and the clocks' settings, read from the GPU's
-// registers as the boot left them, and times RAM with the time base on screen: blocks written and read back, single
-// loads, chained line fills, and loads that follow one at another distance. README.md, "The RAM test", says more.
+// ramtest.c: hwinfo360's RAM test page, to the left of the information page. Each run logs the memory controller's
+// and the clocks' settings, read from the GPU's registers as the boot left them, and times RAM with the time base on
+// screen: blocks written and read back, single loads, chained line fills, and loads that follow one at another
+// distance. README.md, "The RAM test", says more.
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -483,7 +484,8 @@ static void describe_timings(Screen *screen, uint32_t run)
 		cached[i] = load_ticks(&word);
 	char time[16];
 	describe_time(time, sizeof time, typical_ns(cached, LOAD_SAMPLES));
-	add_line(screen, SMALL_SCALE, GREY_ARGB, "Time base 49.875 MHz; a cached load times as %s", time);
+	add_line(screen, SMALL_SCALE, GREY_ARGB, "Run %u; time base 49.875 MHz, a cached load times as %s", (unsigned)run,
+		time);
 
 	BlockTimes block_times[COUNT(blocks)] = { 0 };
 	for (size_t i = 0; i < COUNT(blocks); i++) {
@@ -582,15 +584,40 @@ static void describe_timings(Screen *screen, uint32_t run)
 	describe_wrong(screen, block_times, &big_times);
 }
 
+// The page's title and a blank line, on an empty screen.
+static void begin_page(Screen *screen)
+{
+	screen->count = 0;
+	add_line(screen, TITLE_SCALE, WHITE_ARGB, "Hwinfo360 - RAM Test");
+	add_line(screen, BODY_SCALE, WHITE_ARGB, "%s", "");
+}
+
+static void add_prompt(Screen *screen)
+{
+	add_line(screen, CONTROLS_SCALE, GREY_ARGB, "Press A to perform RAM test");
+}
+
+void ram_test_ready(Screen *screen)
+{
+	begin_page(screen);
+	add_prompt(screen);
+}
+
+void ram_test_running(Screen *screen, uint32_t run)
+{
+	begin_page(screen);
+	add_line(screen, BODY_SCALE, WHITE_ARGB, "Running the test (run %u)...", (unsigned)run);
+}
+
 void ram_test(Screen *screen, uint32_t run)
 {
 	const uint32_t passed_before = passed_count;
 	const uint32_t failed_before = failed_count;
-	screen->count = 0;
-	add_line(screen, TITLE_SCALE, WHITE_ARGB, "RAM test (run %u)", (unsigned)run);
+	begin_page(screen);
 	log_registers(run == 1);
 	describe_timings(screen, run);
-	add_line(screen, SMALL_SCALE, GREY_ARGB, "Press A to run the test again, B to go back.");
+	add_line(screen, BODY_SCALE, WHITE_ARGB, "%s", "");
+	add_prompt(screen);
 	xsdk_log_write("hwinfo360: RAM test run %u: %u checks passed, %u failed", (unsigned)run,
 		(unsigned)(passed_count - passed_before), (unsigned)(failed_count - failed_before));
 }

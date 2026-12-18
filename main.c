@@ -1,6 +1,6 @@
 // hwinfo360: the console's board, bootloaders, CPU, GPU, RAM and DVD drive as the kernel and flash report them, shown
-// on screen and written to the log. X opens the RAM test (ramtest.c), and B or Back ends the title. README.md says
-// where each value comes from.
+// on screen and written to the log. LB and RB turn from that page to the RAM test's (ramtest.c) and the temperatures
+// page (temps.c), and B or Back ends the title. README.md says where each value comes from.
 
 #include <assert.h>
 #include <stdarg.h>
@@ -54,10 +54,36 @@ enum {
 	SWAP_INTERVAL = 1,
 	// The Guide's first opening held a frame up 2.7 s (xsdk:docs/HARDWARE.md, "The Guide, milestone 37").
 	BEGIN_TIMEOUT_MS = 5000,
-	FULL_WIDTH = 1280,
-	LINE_GAP_PIXELS = 8,
 	CLEAR_ARGB = 0xFF101C2C,
+	// How often the temperatures page asks the SMC again.
+	TEMPERATURE_READS_PER_SECOND = 2,
 };
+
+// The pages LB and RB turn through, left to right; the title opens on the information page. They go round: RB on the
+// last turns to the first, and LB on the first to the last.
+typedef enum {
+	PAGE_RAM_TEST,
+	PAGE_INFO,
+	PAGE_TEMPERATURES,
+	PAGES,
+} Page;
+
+// The pages' names in the controls.
+static const char *const page_names[PAGES] = {
+	[PAGE_RAM_TEST] = "RAM Test",
+	[PAGE_INFO] = "Main",
+	[PAGE_TEMPERATURES] = "Temperatures",
+};
+
+static Page page_left(Page page)
+{
+	return (Page)((page + PAGES - 1) % PAGES);
+}
+
+static Page page_right(Page page)
+{
+	return (Page)((page + 1) % PAGES);
+}
 
 // Board codes: the top 4 bits of XboxHardwareInfo->flags (17559 VdDetectSystemType, 0x8015EBF0-0x8015ED10).
 enum {
@@ -996,9 +1022,7 @@ static void describe_dvd(Screen *screen)
 // The line's scale at the display's width, made smaller until every line of that scale fits.
 static uint32_t fitted_scale(const Screen *screen, uint32_t scale, uint32_t width, uint32_t room)
 {
-	uint32_t fitted = scale * width / FULL_WIDTH;
-	if (fitted == 0)
-		fitted = 1;
+	uint32_t fitted = display_scale(scale, width);
 	for (uint32_t i = 0; i < screen->count; i++) {
 		if (screen->scale[i] != scale)
 			continue;
@@ -1014,14 +1038,14 @@ static uint32_t fitted_scale(const Screen *screen, uint32_t scale, uint32_t widt
 	return fitted;
 }
 
-// Text scaled to the display, which is 640 wide on an interlaced output (xsdk:docs/GUIDE.md, "A title's life"). The
-// gaps between lines shrink if the lines wouldn't fit the height otherwise.
-static void draw(const Screen *screen, uint32_t address, uint32_t width, uint32_t height)
+// Text scaled to the display, which is 640 wide on an interlaced output (xsdk:docs/GUIDE.md, "A title's life"), with
+// the bottom pixels above the bottom margin left clear. The gaps between lines shrink if the lines wouldn't fit the
+// height otherwise.
+static void draw_lines(const Screen *screen, uint32_t width, uint32_t height, uint32_t bottom)
 {
-	xsdk_gpu_set_target(width, height);
-	const int32_t margin = (int32_t)(width / 20);
+	const int32_t margin = (int32_t)(width / MARGIN_FRACTION);
 	const uint32_t room = width - 2 * (uint32_t)margin;
-	const uint32_t top = height / 20;
+	const uint32_t top = height / MARGIN_FRACTION;
 	uint32_t scales[LINES];
 	uint32_t tall = 0;
 	for (uint32_t i = 0; i < screen->count; i++) {
@@ -1029,7 +1053,7 @@ static void draw(const Screen *screen, uint32_t address, uint32_t width, uint32_
 		tall += scales[i] * XSDK_TEXT_CELL_HEIGHT;
 	}
 	uint32_t gap = LINE_GAP_PIXELS;
-	const uint32_t space = height - 2 * top;
+	const uint32_t space = height - 2 * top - bottom;
 	if (screen->count > 1 && tall + gap * (screen->count - 1) > space)
 		gap = tall < space ? (space - tall) / (screen->count - 1) : 0;
 	int32_t y = (int32_t)top;
@@ -1037,32 +1061,86 @@ static void draw(const Screen *screen, uint32_t address, uint32_t width, uint32_
 		xsdk_text_draw(margin, y, scales[i], screen->argb[i], screen->text[i]);
 		y += (int32_t)(scales[i] * XSDK_TEXT_CELL_HEIGHT + gap);
 	}
-	// The resolve copies eDRAM into the front buffer, then clears eDRAM for the next frame.
-	xsdk_gpu_resolve(address, width, height, CLEAR_ARGB);
 }
 
-// Draws the screen into the next frame; false if no frame came.
-static bool present(const Screen *screen, uint32_t width, uint32_t height)
+// The page's controls along the bottom, inside the margins: the page LB turns to at the left, what B and Back do in
+// the middle, and the page RB turns to at the right.
+static void draw_controls(Page page, uint32_t width, uint32_t height)
 {
-	uint32_t address;
-	const NTSTATUS status = xsdk_present_begin(&address, BEGIN_TIMEOUT_MS);
+	const uint32_t scale = display_scale(CONTROLS_SCALE, width);
+	const int32_t margin = (int32_t)(width / MARGIN_FRACTION);
+	const int32_t y = (int32_t)(height - height / MARGIN_FRACTION - scale * XSDK_TEXT_CELL_HEIGHT);
+	char left[LINE_BYTES];
+	char right[LINE_BYTES];
+	(void)snprintf(left, sizeof left, "LB: %s", page_names[page_left(page)]);
+	(void)snprintf(right, sizeof right, "RB: %s", page_names[page_right(page)]);
+	static const char middle[] = "B/Back: Exit";
+	uint32_t text_width = 0;
+	uint32_t text_height = 0;
+	xsdk_text_draw(margin, y, scale, GREY_ARGB, left);
+	xsdk_text_measure(middle, scale, &text_width, &text_height);
+	xsdk_text_draw((int32_t)(width - text_width) / 2, y, scale, GREY_ARGB, middle);
+	xsdk_text_measure(right, scale, &text_width, &text_height);
+	xsdk_text_draw((int32_t)width - margin - (int32_t)text_width, y, scale, GREY_ARGB, right);
+}
+
+// Starts the next frame, the display its target; false if no frame came.
+static bool begin_frame(uint32_t *address, uint32_t width, uint32_t height)
+{
+	const NTSTATUS status = xsdk_present_begin(address, BEGIN_TIMEOUT_MS);
 	if (!NT_SUCCESS(status)) {
 		xsdk_log_write("hwinfo360: xsdk_present_begin failed: 0x%08X", (unsigned)status);
 		return false;
 	}
-	draw(screen, address, width, height);
-	xsdk_present_end();
+	xsdk_gpu_set_target(width, height);
 	return true;
 }
 
-// The two screens. B and Back go back on both, as the dashboard's convention has it: on the information screen they
-// end the title, and X runs the RAM test; on the RAM test's they return to the information screen, and A runs the
-// test again. A button counts once, when it goes down.
+static void end_frame(uint32_t address, uint32_t width, uint32_t height)
+{
+	// The resolve copies eDRAM into the front buffer, then clears eDRAM for the next frame.
+	xsdk_gpu_resolve(address, width, height, CLEAR_ARGB);
+	xsdk_present_end();
+}
+
+// Draws the page and its controls into the next frame; false if no frame came. The information page and the RAM
+// test's are lines, screen's; the temperatures page's chart ends above where the controls start.
+static bool present_page(Page page, const Screen *screen, const Temperatures *temperatures, uint32_t width,
+	uint32_t height)
+{
+	uint32_t address;
+	if (!begin_frame(&address, width, height))
+		return false;
+	switch (page) {
+	case PAGE_RAM_TEST:
+	case PAGE_INFO:
+		draw_lines(screen, width, height,
+			display_scale(CONTROLS_SCALE, width) * XSDK_TEXT_CELL_HEIGHT + LINE_GAP_PIXELS);
+		break;
+	case PAGE_TEMPERATURES:
+		draw_temperatures(temperatures, width, height);
+		break;
+	case PAGES:
+		break;
+	}
+	draw_controls(page, width, height);
+	end_frame(address, width, height);
+	return true;
+}
+
+// The pages. LB and RB turn to the page to the left or right, and B and Back end the title, as the dashboard's
+// convention has it at the top; A on the RAM test's page runs the test, as often as it's pressed, and the page keeps
+// the last run's results. A button counts once, when it goes down, and the run holds the frame until it ends. The
+// temperatures page asks the SMC as it turns up, then TEMPERATURE_READS_PER_SECOND times a second.
 static void run(const Screen *info, uint32_t width, uint32_t height)
 {
 	static Screen ram;
 	static Screen running;
-	const Screen *shown = info;
+	static Temperatures temperatures;
+	ram_test_ready(&ram);
+	Page page = PAGE_INFO;
+	bool read_due = true;
+	uint32_t read_at = 0;
 	uint32_t runs = 0;
 	uint32_t held = 0;
 	for (;;) {
@@ -1070,27 +1148,29 @@ static void run(const Screen *info, uint32_t width, uint32_t height)
 		const uint32_t buttons = XamInputGetState(0, 0, &input) == ERROR_SUCCESS ? input.gamepad.buttons : 0;
 		const uint32_t pressed = buttons & ~held;
 		held = buttons;
-		bool test = false;
-		if (shown == info) {
-			if (pressed & (INPUT_GAMEPAD_B | INPUT_GAMEPAD_BACK))
-				return;
-			test = pressed & INPUT_GAMEPAD_X;
-		} else if (pressed & (INPUT_GAMEPAD_B | INPUT_GAMEPAD_BACK)) {
-			shown = info;
-		} else {
-			test = pressed & INPUT_GAMEPAD_A;
-		}
-		if (test) {
+		if (pressed & (INPUT_GAMEPAD_B | INPUT_GAMEPAD_BACK))
+			return;
+		const Page before = page;
+		if (pressed & INPUT_GAMEPAD_LEFT_SHOULDER)
+			page = page_left(page);
+		if (pressed & INPUT_GAMEPAD_RIGHT_SHOULDER)
+			page = page_right(page);
+		read_due = read_due || page != before;
+		if (page == PAGE_RAM_TEST && page == before && pressed & INPUT_GAMEPAD_A) {
 			runs++;
-			running.count = 0;
-			add_line(&running, TITLE_SCALE, WHITE_ARGB, "RAM test");
-			add_line(&running, BODY_SCALE, WHITE_ARGB, "Running the test (run %u)...", (unsigned)runs);
-			if (!present(&running, width, height))
+			ram_test_running(&running, runs);
+			if (!present_page(page, &running, &temperatures, width, height))
 				return;
 			ram_test(&ram, runs);
-			shown = &ram;
 		}
-		if (!present(shown, width, height))
+		// The time base's low word comes back round in 86 s, but turning away from the page and back sets read_due.
+		if (page == PAGE_TEMPERATURES &&
+			(read_due || time_base() - read_at >= TIME_BASE_HZ / TEMPERATURE_READS_PER_SECOND)) {
+			read_temperatures(&temperatures);
+			read_at = time_base();
+			read_due = false;
+		}
+		if (!present_page(page, page == PAGE_RAM_TEST ? &ram : info, &temperatures, width, height))
 			return;
 	}
 }
@@ -1115,8 +1195,9 @@ static int show(const Screen *screen)
 		xsdk_log_write("hwinfo360: xsdk_text_open failed: 0x%08X", (unsigned)status);
 		return 1;
 	}
-	xsdk_log_write("hwinfo360: the display is %ux%u; press X for the RAM test, B or Back to end", (unsigned)width,
-		(unsigned)height);
+	xsdk_log_write("hwinfo360: the display is %ux%u; press LB or RB to turn the pages, A on the RAM test's to run it, B "
+				   "or Back to end",
+		(unsigned)width, (unsigned)height);
 	run(screen, width, height);
 	xsdk_present_close();
 	xsdk_text_close();
@@ -1137,8 +1218,6 @@ int main(void)
 	describe_gpu(&screen, board);
 	describe_ram(&screen, board, hwinit);
 	describe_dvd(&screen);
-	add_line(&screen, BODY_SCALE, WHITE_ARGB, "%s", "");
-	add_line(&screen, SMALL_SCALE, GREY_ARGB, "Press X for a RAM test, B or Back to exit.");
 	xsdk_log_write("checks: %u passed, %u failed", (unsigned)passed_count, (unsigned)failed_count);
 	return show(&screen);
 }

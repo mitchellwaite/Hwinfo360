@@ -3,5 +3,6 @@
 # line comes from").
 
 xboxkrnl.exe  0x025  HalReadWritePCISpace
+xboxkrnl.exe  0x029  HalSendSMCMessage
 xboxkrnl.exe  0x156  XboxHardwareInfo           variable
 xboxkrnl.exe  0x2AC  HalGetMemoryInformation

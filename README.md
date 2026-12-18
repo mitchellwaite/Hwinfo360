@@ -1,9 +1,11 @@
 # Hwinfo360
 
-A tool to print information about the hardware in an Xbox 360, with a second screen that reads the memory
-controller's settings and times RAM. It's an [xsdk](https://github.com/xenosworks/xsdk) title for RGH consoles: it asks
-the running kernel (17559) what it knows, reads the bootloaders' headers from the flash, draws it on screen, and writes
-it to `hwinfo360.log` beside the `.xex`. X opens the RAM test, and B or Back exits.
+A tool to print information about the hardware in an Xbox 360, with a page that reads the memory controller's
+settings and times RAM, and a page of live temperatures. It's an [xsdk](https://github.com/xenosworks/xsdk) title for
+RGH consoles: it asks the running kernel (17559) what it knows, reads the bootloaders' headers from the flash, draws it
+on screen, and writes it to `hwinfo360.log` beside the `.xex`. It opens on the information page, Main, with the RAM
+test's page to its left and the temperatures page to its right. LB and RB turn left and right through the pages,
+which go round, and the bottom of each names the pages they turn to. B or Back exits.
 
 ```
 Hwinfo360
@@ -16,19 +18,38 @@ RAM: 512MB 4x128MB K4J10324KG-HC14
      Vendor: 1 (Samsung) Revision: 2
 DVD: HL-DT-ST DVD-ROM GDR3120L 0047
 
-Press X for a RAM test, B or Back to exit.
+
+LB: RAM Test                B/Back: Exit                RB: Temperatures
 ```
 
 ```
-RAM test (run 1)
-Time base 49.875 MHz; a cached load times as <time>
+Hwinfo360 - Temperatures
+100 ┐
+ 80 ┤
+ 60 ┤  ▄▄▄▄                ▄▄▄▄
+ 40 ┤  ████      ████      ████
+ 20 ┤  ████      ████      ████      ████
+  0 ┴────────────────────────────────────────
+     <value>   <value>   <value>   <value>
+       CPU       GPU      eDRAM     Board
+
+LB: Main                    B/Back: Exit                    RB: RAM Test
+```
+
+```
+Hwinfo360 - RAM Test
+
+Run 1; time base 49.875 MHz, a cached load times as <time>
 4KB   read <time> (<rate>MB/s), first word <time>
 64KB  read <time> (<rate>MB/s), first word <time>
 Write+flush 4KB <time>, 64KB <time> (<rate>MB/s)
 One line: last word <time>, dirty write-back <time>
 Chained fills: <time> each in 64KB, <time> in 4MB
 Row conflict: <time> at <distance> apart, best <time> at <distance>
-Press A to run the test again, B to go back.
+
+Press A to perform RAM test
+
+LB: Temperatures            B/Back: Exit            RB: Main
 ```
 
 (Examples of the layout, not a real console's output.)
@@ -49,9 +70,9 @@ That makes `build/hwinfo360.xex`. Copy it to the console over FTP and launch it 
 Worked out from IDA databases of kernel 17559 and the decrypted CBs and SCs xeBuild ships, with the hwinit script
 disassembled by `hwinit_dis.py`. Addresses are 17559's.
 
-The title imports three exports that xsdk's import table doesn't list, through xsdk's own `tools/gen_imports.py` and
-`imports.txt`: `HalReadWritePCISpace` (ordinal 37), `XboxHardwareInfo` (342, a variable) and
-`HalGetMemoryInformation` (684).
+The title imports four exports that xsdk's import table doesn't list, through xsdk's own `tools/gen_imports.py` and
+`imports.txt`: `HalReadWritePCISpace` (ordinal 37), `HalSendSMCMessage` (41), `XboxHardwareInfo` (342, a variable)
+and `HalGetMemoryInformation` (684).
 
 ### Board
 
@@ -276,11 +297,26 @@ DvdPairTool does. The line is the vendor, product and revision fields (bytes 8-1
 trailing spaces. The kernel doesn't export the reply it got at boot, and none of the driver's control codes traced in
 `SataCdRomDeviceControl` hands it back.
 
+## Temperatures
+
+The page to the right of the information page. As it turns up, and twice a second while it shows, the title asks the
+SMC for its sensors' readings: `HalSendSMCMessage` (`0x80067F48`) with command `0x07` in a 16-byte message. The 16-byte
+reply starts with the command again, then gives the CPU's, GPU's, eDRAM's and board's readings in that order, each a
+little-endian 16-bit count of 1/256 °C (DashLaunch's `xkelib/kernel/keSmc.h`, `smc_query_sensor`, and
+`dll/tasks/tempbcast.c`).
+
+Each sensor's bar runs from 0 °C at the axis to 100 °C at the top, in 10 rows of the font's block elements, U+2581 to
+U+2588, so its height moves in eighths of a row, 1.25 °C; a reading over 100 °C stops at the top. Faint lines mark
+every 20 °C. The value below the bar is the reading to a tenth of a degree. A bar is green, and yellow once its value
+is over 80 °C for the CPU, 75 °C for the GPU or 78 °C for the eDRAM; the board's stays green. If the reply doesn't
+start with `0x07`, a red line gives the byte it does start with in place of the chart.
+
 ## The RAM test
 
-X on the information screen runs the RAM test and shows its timings on a second screen; the memory controller's and
-clocks' settings go to the log. A runs it all again, and B or Back goes back to the information screen. B and Back
-follow the dashboard's convention on both screens: on the information screen they end the title.
+The page to the left of the information page. Until the first run it says only `Press A to perform RAM test`. A runs
+the test, as often as it's pressed: the page shows which run is going on, then that run's timings, with the line again
+below them; the memory controller's and clocks' settings go to the log. Turning away and back keeps the last run's
+results. B and Back end the title from every page, as the dashboard's convention has it at the top level.
 
 ### Memory controller and clocks
 
@@ -321,8 +357,8 @@ The times come from the time base, which runs at 49.875 MHz, about 20ns a tick (
 value and an `isync` hold the second read until the value has arrived, as Linux's PowerPC `readl` does. Flushed means
 `dcbf` on each 128-byte line, then `sync`: written back to RAM if dirty, and in neither cache.
 
-The line above the times says what a load from the cache times as: the cost of the timing itself, which every
-single-load time includes.
+The line above the times gives the run's number and what a load from the cache times as: the cost of the timing
+itself, which every single-load time includes.
 
 | Line | What it times |
 |---|---|
@@ -380,3 +416,7 @@ nanoseconds with its physical address, and the second load's time at all 15 dist
 - the chains came back round to where they started, every run.
 
 Then it logs the run's counts.
+
+The temperatures page's first query makes one more check, that the SMC answered it. The log has the reply's 16 bytes,
+and the four readings when it answered, for that first query and whenever the SMC stops or starts answering; the
+readings in between go only to the screen.
