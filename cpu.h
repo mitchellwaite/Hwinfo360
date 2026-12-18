@@ -6,16 +6,14 @@
 #include <stdint.h>
 
 enum {
-	// Xenon's cache line (xsdk:docs/HARDWARE.md, "Segments on 128-byte lines run").
 	CACHE_LINE_BYTES = 128,
-	// The CPU's 3192 MHz over 64 (xsdk:src/time.c; docs/HARDWARE.md, "The time base runs at 49.875 MHz").
+	// The CPU's 3192 MHz over 64.
 	TIME_BASE_HZ = 49875000,
 };
 
 static inline uint32_t read_pvr(void)
 {
 	uint32_t pvr;
-	// The kernel reads it the same way (17559 VdDetectSystemType, 0x8015EC2C).
 	__asm__ volatile("mfpvr %0" : "=r"(pvr));
 	return pvr;
 }
@@ -58,7 +56,7 @@ static inline void flush_lines(const void *data, uint32_t bytes)
 }
 
 // Waits until value has been loaded: a trap that never fires needs it, and isync holds what follows until the trap
-// has run (Linux's PowerPC readl, arch/powerpc/include/asm/io.h).
+// has run.
 static inline void wait_for_load(uint32_t value)
 {
 	__asm__ volatile("twi 0, %0, 0\n\tisync" : : "r"(value) : "memory");
@@ -73,8 +71,7 @@ static inline uint32_t load_ticks(const uint32_t *word)
 	return time_base() - start;
 }
 
-// A little-endian register, loaded byte-reversed as the kernel loads the GPU's (17559
-// HalpCaptureMemoryInitializeState, lwbrx at 0x80069D20).
+// A little-endian device register, loaded byte-reversed.
 static inline uint32_t read_register(uintptr_t address)
 {
 	uint32_t value;

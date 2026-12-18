@@ -1,5 +1,4 @@
-// What main.c, ramtest.c and temps.c share: a screen's lines and layout, the log's checks, the kernel export main.c
-// and ramtest.c use, and the temperatures page.
+// What hwinfo360's pages share: screen lines and layout, the log's checks, and each page's entry points.
 #ifndef HWINFO_H
 #define HWINFO_H
 
@@ -53,19 +52,20 @@ void add_line(Screen *screen, uint32_t scale, uint32_t argb, const char *format,
 // Adds to the end of text, which holds bytes; what doesn't fit is cut off.
 void append(char *text, size_t bytes, const char *format, ...) __attribute__((format(printf, 3, 4)));
 
-// The RAM test page's lines (ramtest.c): before the first run, its title and the line that says how to run it...
+// The Details page's lines (details.c), all logged so they're saved if the NAND fails.
+void read_details(Screen *screen);
+
+// The RAM test page's lines (ramtest.c): before the first run...
 void ram_test_ready(Screen *screen);
-// ...while a run goes on, which run it is...
+// ...during a run...
 void ram_test_running(Screen *screen, uint32_t run);
-// ...and after it, the run's results, which this puts on screen, and the line again. run counts from 1; on the first,
-// the log names each register before it's read.
+// ...and its results. run counts from 1.
 void ram_test(Screen *screen, uint32_t run);
 
-// One GPU register, read as the kernel reads them (ramtest.c). With announce, the log names the register first: if the
-// read traps and ends the title, the log's last line says which one.
+// One GPU register (ramtest.c). With announce, the log names the register first, in case the read crashes the title.
 uint32_t read_gpu_register(uint32_t offset, bool announce);
 
-// Kernel 17559's copies of GPU registers 0x1C and 0x20, made at boot (0x80069DF0).
+// The kernel's copies of GPU registers 0x1C and 0x20, made at boot.
 void HalGetMemoryInformation(uint32_t *config, uint32_t *summary);
 
 // The SMC's last answer to the sensor query (temps.c).
@@ -78,12 +78,9 @@ typedef struct {
 	uint16_t raw[SENSORS];
 } Temperatures;
 
-// Asks the SMC for the temperatures. The first time, it makes a check that the SMC answered; the log has the reply
-// then, and each time the SMC stops or starts answering.
+// Asks the SMC for the temperatures. The log gets the reply the first time, and when the SMC stops or starts answering.
 void read_temperatures(Temperatures *temperatures);
-// Queues the temperatures page: its title, and each sensor's bar from 0 to 100 degrees C with its value and name below,
-// or a red line in their place when the SMC didn't answer. The names end above the controls main.c draws along the
-// bottom.
+// Draws the temperatures page's title and chart, or a red line if the SMC didn't answer.
 void draw_temperatures(const Temperatures *temperatures, uint32_t width, uint32_t height);
 
 #endif

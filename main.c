@@ -1,6 +1,5 @@
-// hwinfo360: the console's board, bootloaders, CPU, GPU, RAM and DVD drive as the kernel and flash report them, shown
-// on screen and written to the log. LB and RB turn from that page to the RAM test's (ramtest.c) and the temperatures
-// page (temps.c), and B or Back ends the title. README.md says where each value comes from.
+// hwinfo360: the main page (the console's board, bootloaders, CPU, GPU, RAM and DVD drive), the page loop, and the
+// screen drawing the pages share. The other pages are in details.c, ramtest.c and temps.c.
 
 #include <assert.h>
 #include <stdarg.h>
@@ -18,8 +17,7 @@
 #include "xsdk/present.h"
 #include "xsdk/text.h"
 
-// The kernel's description of the hardware (DashLaunch:xkelib/kernel/_kernelext.h). Kernel 17559's
-// VdDetectSystemType puts the board's code in the top 4 bits of flags (0x8015EB40).
+// The kernel's description of the hardware. The top 4 bits of flags are the board's code.
 typedef struct {
 	uint32_t flags;
 	uint8_t processor_count;
@@ -29,8 +27,7 @@ typedef struct {
 	uint16_t bootloader_flags;
 } XBOX_HARDWARE_INFO;
 
-// What SataCdRomStartScsiPassThrough takes: length 0x24, data_in non-zero for data from the drive, an even
-// data_bytes of at most 0x20000 at an even address (17559 0x8009B568; DvdPairTool:DvdPair.cpp, ODD_SCSI_REQUEST).
+// The DVD drive's SCSI pass-through request. data_in is non-zero for data from the drive.
 typedef struct {
 	uint16_t length;
 	uint8_t reserved[5];
@@ -44,25 +41,24 @@ static_assert(sizeof(SCSI_PASS_THROUGH_DIRECT) == 0x24, "the kernel checks the r
 
 // Exports xsdk's import table doesn't list, imported through imports.txt.
 extern const XBOX_HARDWARE_INFO *const XboxHardwareInfo;
-// Copies PCI configuration space into buffer, in the bus's byte order (17559 0x8006A558; VdDetectSystemType reads
-// its result with lhbrx).
+// Copies PCI configuration space into buffer, little-endian.
 void HalReadWritePCISpace(uint32_t bus, uint32_t device, uint32_t function, uint32_t offset, void *buffer,
 	uint32_t bytes, uint32_t write);
 
 enum {
 	BUFFERS = 2,
 	SWAP_INTERVAL = 1,
-	// The Guide's first opening held a frame up 2.7 s (xsdk:docs/HARDWARE.md, "The Guide, milestone 37").
+	// Long enough for the Guide's first opening, which can hold a frame up for a few seconds.
 	BEGIN_TIMEOUT_MS = 5000,
 	CLEAR_ARGB = 0xFF101C2C,
 	// How often the temperatures page asks the SMC again.
 	TEMPERATURE_READS_PER_SECOND = 2,
 };
 
-// The pages LB and RB turn through, left to right; the title opens on the information page. They go round: RB on the
-// last turns to the first, and LB on the first to the last.
+// The pages, left to right. LB and RB wrap round at the ends.
 typedef enum {
 	PAGE_RAM_TEST,
+	PAGE_DETAILS,
 	PAGE_INFO,
 	PAGE_TEMPERATURES,
 	PAGES,
@@ -71,6 +67,7 @@ typedef enum {
 // The pages' names in the controls.
 static const char *const page_names[PAGES] = {
 	[PAGE_RAM_TEST] = "RAM Test",
+	[PAGE_DETAILS] = "Details",
 	[PAGE_INFO] = "Main",
 	[PAGE_TEMPERATURES] = "Temperatures",
 };
@@ -85,7 +82,7 @@ static Page page_right(Page page)
 	return (Page)((page + 1) % PAGES);
 }
 
-// Board codes: the top 4 bits of XboxHardwareInfo->flags (17559 VdDetectSystemType, 0x8015EBF0-0x8015ED10).
+// Board codes, from the top 4 bits of XboxHardwareInfo->flags.
 enum {
 	BOARD_SHIFT = 28,
 	BOARD_CODES = 16,
@@ -99,8 +96,7 @@ enum {
 	BOARD_ANY = 0x7F,
 };
 
-// The GPU is PCI device 2 on bus 0, and its vendor ID is Microsoft's, 0x1414 (17559 VdDetectSystemType,
-// 0x8015EB54-0x8015EBB0).
+// The GPU is PCI device 2 on bus 0, with Microsoft's vendor ID.
 enum {
 	PCI_BUS = 0,
 	PCI_GPU_DEVICE = 2,
@@ -115,26 +111,16 @@ enum {
 };
 
 enum {
-	// The bits of register 0x20 hwinit sets: flags 0-2, vendor ID 8-11, revision 12-15 (CB_B 16128 hwinit @0910).
+	// The memory summary hwinit leaves in register 0x20: flags in bits 0-2, vendor ID in 8-11, revision in 12-15.
 	SUMMARY_BITS = 0x0000FF07,
 	SUMMARY_VENDOR_SHIFT = 8,
 	SUMMARY_REVISION_SHIFT = 12,
-	// From Falcon's CB_Bs on, hwinit's last write to register 0x1C is 0x00356CA9 with a flag in the top byte (CB_B 5772
-	// @1591, 6752 @159F, 16128 @090F). Xenon's and Zephyr's CB_Bs leave training results in 0x1C and 0x20 instead, and
-	// no summary (CB_B 1942 @09A4; 4569 @09B1 and @0F85).
+	// From Falcon's CBs on, hwinit marks the summary with this in register 0x1C. Xenon's and Zephyr's leave none.
 	SUMMARY_SIGNATURE = 0x00356CA9,
 	SUMMARY_SIGNATURE_MASK = 0x00FFFFFF,
-	// Xenon's and Zephyr's CBs keep a copy of the extended mode register they send the chips in register 0x14, and
-	// choose it by vendor. Its low byte, by the hwinit families below (README.md, "RAM"):
-	//   0x08  Qimonda: 1897 and 1902 (1902 @0C60)
-	//   0x0A  Qimonda: 1903-1928 (1928 @0E94) and Zephyr's (4562 @0435); in 4558's family, revision 0 only (4569 @0608)
-	//   0xB8  Qimonda: 1888 and 1940-1942 (1942 @02C7)
-	//   0xB9  Hynix: all (1942 @02CA, 4569 @0624)
-	//   0x09  any other: all; in 4558's family, Qimonda's other revisions too (4569 @061A)
-	// Bit 2 follows register 0x2A4, not the vendor (1942 @02CC-@02CF, 4569 @0626-@0629). On the user's Zephyr it read
-	// 0x0D802006: 0x0620800D with its bytes reversed. hwinit stores registers in the order the kernel reads them, as
-	// 0x20 shows (4569 @09A4-@09B1 make 0x0003002D, which HalGetMemoryInformation gives as such), and nothing in the
-	// kernel writes 0x14, so something else stored it again reversed. Either order is taken.
+	// Xenon's and Zephyr's CBs leave the extended mode register they send the chips in register 0x14, chosen by vendor.
+	// Its low byte is 0x08, 0x0A or 0xB8 for Qimonda (by CB build), 0xB9 for Hynix and 0x09 for the rest. Bit 2 doesn't
+	// depend on the vendor. Some consoles have it byte-reversed, so either order is taken.
 	REGISTER_EMRS = 0x14,
 	EMRS_SHAPE_MASK = 0xFFFFFF00,
 	EMRS_SHAPE = 0x06208000,
@@ -144,19 +130,17 @@ enum {
 	EMRS_QIMONDA = 0x0A,
 	EMRS_QIMONDA_1940 = 0xB8,
 	EMRS_HYNIX = 0xB9,
-	// Xenon's CBs choose by vendor only when PCI device 1's revision isn't 0, and leave 0xB9 otherwise. They read it at
-	// 0xD0008008 (1942 @02BE), which is bus 0, device 1, function 0 to 17559's HalReadWritePCISpace
-	// (0x8006A564-0x8006A584).
+	// Xenon's CBs only choose by vendor when PCI device 1's revision isn't 0, and leave 0xB9 otherwise.
 	PCI_HWINIT_DEVICE = 1,
 	NIBBLE = 0xF,
-	// MmQueryStatistics counts 4 KB pages (xsdk:src/sbrk.c).
+	// MmQueryStatistics counts 4 KB pages.
 	PAGES_PER_MB = 256,
 	PARTS_MAX = 8,
 	// Parts' names this much alike are shown as one name with what differs in brackets.
 	SHARED_HEAD_MIN = 4,
 };
 
-// GDDR3 vendor IDs as AMD lists them (linux:drivers/gpu/drm/amd/include/atombios.h, SAMSUNG to MICRON).
+// GDDR3 vendor IDs.
 enum {
 	VENDOR_SAMSUNG = 0x1,
 	VENDOR_QIMONDA = 0x2,
@@ -178,8 +162,8 @@ static const char *const vendor_names[16] = {
 	[0xF] = "Micron",
 };
 
-// xkelib's names for the codes (DashLaunch:xkelib/kernel/console_type.h). The kernel can't tell Jasper from Tonasket,
-// Corona from Waitsburg or Stingray, or Winchester from Barracuda. It also sets 8, which has no name there.
+// The kernel can't tell Jasper from Tonasket, Corona from Waitsburg or Stingray, or Winchester from Barracuda. It also
+// sets code 8, which has no name.
 static const char *const board_names[BOARD_CODES] = {
 	[0] = "Xenon",
 	[1] = "Zephyr",
@@ -190,10 +174,8 @@ static const char *const board_names[BOARD_CODES] = {
 	[6] = "Winchester",
 };
 
-// The flash starts with a header whose entry is the first bootloader's offset. Each bootloader starts with a header
-// that gives its size, and the next starts where it ends, rounded up to 16 bytes. The headers are plaintext and
-// big-endian (DashLaunch:xkelib/kernel/keNand.h, BLDR_HEADER and BLDR_FLASH; DashLaunch:usvr/nand.cpp,
-// Nand::enumImageType and Nand::readBlData).
+// The flash header's entry is the first bootloader's offset. Each bootloader's header gives its size, and the next
+// starts where it ends, rounded up to 16 bytes. The headers are plaintext and big-endian.
 enum {
 	BOOTLOADER_HEADER_BYTES = 16,
 	BOOTLOADER_MAGIC = 0,
@@ -210,13 +192,11 @@ enum {
 	MAGIC_SC = 0x5343,
 };
 
-// \Device\Flash opened as a whole takes FILE_OPEN and no FILE_DIRECTORY_FILE, and reads without the NAND's spare
-// bytes (17559 SfcxFsdCreate, 0x80092510-0x80092580; nand.cpp, Nand::ReadFlash).
+// The whole flash, read without the NAND's spare bytes.
 static const char FLASH_DEVICE[] = "\\Device\\Flash";
 
-// The bootloaders' names by their kinds in flash order, C for a CB, B for an SB and S for an SC (the user): a single
-// CB, a split CB, RGH3, a devkit's, XDKBuild and RGH3 XDKBuild. The last carries hwinit; the CB_A, CB_X and SBs
-// read for this title have no hwinit script (README.md, "Bootloaders").
+// The bootloaders' names by their kinds in flash order (C for a CB, B for an SB, S for an SC): a single CB, a split
+// CB, RGH3, a devkit's, XDKBuild and RGH3 XDKBuild. The last one runs hwinit.
 static const struct {
 	const char *kinds;
 	const char *names[BOOTLOADERS_MAX];
@@ -229,23 +209,21 @@ static const struct {
 	{ "CCBS", { "CB_A", "CB_X", "SB", "SC" } },
 };
 
-// What the hwinit scripts read for this title leave the information screen, by the bootloader that carries them
-// (README.md, "Bootloaders").
+// What the last bootloader's hwinit leaves for the RAM line to read.
 typedef enum {
-	// A build not read: any of the below.
+	// A build not in hwinit_builds: any of the below.
 	HWINIT_UNKNOWN,
-	// The memory summary in 0x1C and 0x20: CBs from 5770 on, and the SCs, whose scripts are those of the retail CB_Bs
-	// of their day (SC 17489 Xenon @1972-@1987, phat @18F0-@1905, slim @09BC-@09D1; 12625 slim @05FB-@0610).
+	// The memory summary in 0x1C and 0x20: CBs from 5770 on, and the SCs.
 	HWINIT_SUMMARY,
-	// No summary; 0x14 chosen by vendor while PCI device 1's revision isn't 0, Qimonda's 0x08 (1902 @0C60)...
+	// No summary; 0x14 chosen by vendor while PCI device 1's revision isn't 0, with 0x08 for Qimonda...
 	HWINIT_XENON_08,
-	// ...0x0A (1928 @0E94)...
+	// ...0x0A...
 	HWINIT_XENON_0A,
-	// ...or 0xB8 (1942 @02C7).
+	// ...or 0xB8.
 	HWINIT_XENON_B8,
-	// No summary; 0x14 chosen by vendor whatever PCI device 1's revision, Qimonda's 0x0A (4562 @0435)...
+	// No summary; 0x14 always chosen by vendor, with 0x0A for Qimonda...
 	HWINIT_ZEPHYR,
-	// ...or 0x0A for revision 0 alone (4569 @05F6-@0624). Falcon's first CBs, 5761 and 5766, are of this family.
+	// ...or 0x0A for Qimonda revision 0 only. Falcon's first CBs, 5761 and 5766, do this too.
 	HWINIT_ZEPHYR_REVISION,
 } Hwinit;
 
@@ -259,7 +237,7 @@ static const char *const hwinit_descriptions[] = {
 	[HWINIT_ZEPHYR_REVISION] = "no summary; 0x14 0x0A for Qimonda revision 0, 0x09 for its others",
 };
 
-// The builds read, from xeBuild's CBs and SCs (README.md, "Bootloaders").
+// The CB and SC builds whose hwinit is known.
 static const struct {
 	uint16_t magic;
 	uint16_t first;
@@ -304,7 +282,7 @@ typedef struct {
 	const char *name;
 } Name;
 
-// The CPUs' PVRs and the GPUs' PCI device IDs, from the user.
+// CPU PVRs and GPU PCI device IDs.
 static const Name cpu_names[] = {
 	{ 0x00710100, "DD1" },
 	{ 0x00710200, "DD2" },
@@ -330,48 +308,45 @@ typedef struct {
 	uint8_t vendor;
 	uint8_t chip_mb;
 	uint8_t boards;
-	// The revisions the part can report, from the user or the CB_Bs it shipped with (README.md, "Revisions").
+	// The revisions the part can report.
 	uint16_t revisions;
 	const char *part;
 } RamPart;
 
-// The parts each board shipped with, from the user. Tonasket counts as Jasper, Waitsburg and Stingray as Corona, and
-// Barracuda as Winchester, as the kernel counts them.
+// The parts each board shipped with. Tonasket counts as Jasper, Waitsburg and Stingray as Corona, and Barracuda as
+// Winchester, as the kernel can't tell them apart.
 static const RamPart ram_parts[] = {
 	{ VENDOR_SAMSUNG, 64, BOARD_XENON, ANY_REVISION, "K4J52324QC-BC14" },
 	{ VENDOR_SAMSUNG, 64, BOARD_ZEPHYR, ANY_REVISION, "K4J52324QE-BC14" },
-	// Jasper's CB_Bs (6751-6754) take Samsung revisions 1 and 4 only, and so do Trinity's (9188-9231).
+	// Jasper's and Trinity's CBs take Samsung revisions 1 and 4 only.
 	{ VENDOR_SAMSUNG, 128, BOARD_JASPER, REVISION(1) | REVISION(4), "K4J10324QD-HC14" },
 	{ VENDOR_SAMSUNG, 128, BOARD_TRINITY | BOARD_CORONA, REVISION(1) | REVISION(4), "K4J10324KE-HC14" },
-	// Corona's CB_Bs (13121 on) add revision 2, and KG is the Samsung part that came with them.
+	// Corona's CBs add revision 2, for KG.
 	{ VENDOR_SAMSUNG, 128, BOARD_CORONA | BOARD_WINCHESTER, REVISION(2), "K4J10324KG-HC14" },
-	// The 512 Mbit AF parts report 0 and BF 3 (the user), the two Qimonda revisions Zephyr's CB_Bs (4569-4580) give
-	// their own timing.
+	// The AF parts report revision 0, and BF revision 3.
 	{ VENDOR_QIMONDA, 64, BOARD_XENON, REVISION(0), "HYB18H512321AF-13" },
 	{ VENDOR_QIMONDA, 64, BOARD_ZEPHYR, REVISION(0), "HYB18H512322AF-13" },
 	{ VENDOR_QIMONDA, 64, BOARD_ZEPHYR | BOARD_FALCON, REVISION(3), "HYB18H512321BF-14" },
-	// Falcon's CB_Bs (5771-5774) single out Qimonda revision 4; Jasper's, for which this is the only Qimonda part,
-	// take 4 and 5.
+	// Falcon's CBs single out Qimonda revision 4; Jasper's take 4 and 5.
 	{ VENDOR_QIMONDA, 128, BOARD_FALCON | BOARD_JASPER, REVISION(4) | REVISION(5), "HYB18H1G321AF-14" },
 	{ VENDOR_HYNIX, 64, BOARD_ZEPHYR | BOARD_FALCON, ANY_REVISION, "HY5RS123235BFP-14" },
-	// Jasper's CB_Bs single out Hynix revision 4 as they do every 128 MB part they take.
+	// On Jasper, Hynix revision 4 is the 128 MB part.
 	{ VENDOR_HYNIX, 64, BOARD_JASPER, ANY_REVISION & ~REVISION(4), "H5RS5223CFR-14C" },
 	{ VENDOR_HYNIX, 128, BOARD_JASPER | BOARD_TRINITY | BOARD_CORONA, REVISION(4), "H5RS1H23MFR-14C" },
 	{ VENDOR_ELPIDA, 128, BOARD_TRINITY, ANY_REVISION, "U1032AABG-14-F" },
-	// Corona's 13121 takes Winbond revision 0 only; 13182 adds 8, for KB (the user).
+	// Corona's first CBs take Winbond revision 0 only; later ones add 8, for KB.
 	{ VENDOR_WINBOND, 128, BOARD_CORONA, REVISION(0), "W641GG2JB-14" },
 	{ VENDOR_WINBOND, 128, BOARD_CORONA | BOARD_WINCHESTER, REVISION(8), "W641GG2KB-14" },
 };
 
-// The DVD drive's INQUIRY, sent as the kernel's SataCdRomInitialize sends it, 12 00 00 00 24 C0, through the SCSI
-// pass-through control code (DvdPairTool:DvdPair.cpp, Odd_DetectDrive and IOCTL_ODD_RAW_CMD).
+// The DVD drive's INQUIRY, 12 00 00 00 24 C0 as the kernel sends it, through the SCSI pass-through control code.
 enum {
 	IOCTL_SCSI_PASS_THROUGH_DIRECT = 0x4D014,
 	OBJ_CASE_INSENSITIVE = 0x40,
 	SCSI_INQUIRY = 0x12,
 	INQUIRY_BYTES = 36,
 	INQUIRY_CONTROL = 0xC0,
-	// The kernel takes no sense buffer or one of at least 0x12 bytes (17559 0x8009B580-0x8009B590).
+	// The kernel takes no sense buffer or one of at least 0x12 bytes.
 	SENSE_BYTES = 18,
 	SENSE_PRESENT_MASK = 0x7E,
 	SENSE_PRESENT = 0x70,
@@ -431,7 +406,7 @@ static const char *find_name(const Name *names, size_t count, uint32_t id)
 
 static uint32_t board_mask(uint32_t board)
 {
-	// The kernel picks 8 by Corona's GPU and PCI bridge (VdDetectSystemType), so its RAM is taken to be Corona's.
+	// The kernel picks code 8 by Corona's GPU and PCI bridge, so its RAM is taken to be Corona's.
 	if (board == 8)
 		return BOARD_CORONA;
 	return board_names[board] ? 1u << board : BOARD_ANY;
@@ -479,8 +454,8 @@ typedef struct {
 	uint32_t build;
 } Bootloader;
 
-// The bootloaders from the flash header's entry on while they are CBs, SBs or SCs, at most one more than
-// BOOTLOADERS_MAX, as the kernel's loader comes next. A failed read past the first only ends the walk.
+// The bootloaders from the flash header's entry on, while they are CBs, SBs or SCs, up to BOOTLOADERS_MAX + 1. A failed
+// read past the first only ends the walk.
 static NTSTATUS read_bootloaders(Bootloader *found, uint32_t *count)
 {
 	*count = 0;
@@ -600,8 +575,7 @@ static uint32_t little_endian16(const uint8_t *bytes)
 	return bytes[0] | (uint32_t)bytes[1] << 8;
 }
 
-// Whether the GPU is the one kernel 17559 picks the board by: 2 for 0x5821, 3 for 0x5831, 4, 5 and 8 for 0x5841, and 6
-// for any other; it picks 0 and 1 by the video encoder and the CPU (VdDetectSystemType, 0x8015EC20-0x8015ECE4).
+// Whether the GPU is the one the kernel picks this board code by. It picks codes 0 and 1 by other parts.
 static bool gpu_fits_board(uint32_t board, uint32_t device)
 {
 	switch (board) {
@@ -671,8 +645,7 @@ typedef struct {
 	bool kept;
 	uint32_t vendor;
 	uint32_t revision;
-	// ...or, from the extended mode register Xenon's and Zephyr's CBs chose by them, the revisions each vendor's chips
-	// may have, none for a vendor they can't be.
+	// ...or, from register 0x14, the revisions each vendor's chips may have, none for a vendor it rules out.
 	uint16_t revisions[16];
 	// GPU register 0x14 as read, when it was.
 	bool emrs_read;
@@ -687,9 +660,8 @@ typedef enum {
 	RAM_WRONG,
 } RamTold;
 
-// The board's parts that fit what was found. When hwinit kept the vendor and revision: the vendor's parts that can
-// report the revision, or all of them when none can, as the revisions are worked out from CB_Bs rather than read from
-// datasheets; *revision_fits says which it was.
+// The board's parts that fit what was found. With a summary, that's the vendor's parts that can report its revision,
+// or all the vendor's parts if none can; *revision_fits says which.
 static uint32_t matching_parts(const RamFound *ram, uint32_t board, const RamPart **found, bool *revision_fits)
 {
 	const uint32_t boards = board_mask(board);
@@ -721,16 +693,14 @@ static uint32_t board_parts(uint32_t board, const RamPart **found)
 	return count;
 }
 
-// How many chips of chip_mb make up total_mb: 4 or 8, as every board has, from what MmQueryStatistics counts rounded
-// to the nearest chip, as it can come up a little short; 0 when neither fits.
+// How many chips of chip_mb make up total_mb, rounded as MmQueryStatistics can come up short: 4 or 8, or 0 for neither.
 static uint32_t chips_in(uint32_t total_mb, uint32_t chip_mb)
 {
 	const uint32_t chips = (total_mb + chip_mb / 2) / chip_mb;
 	return chips == 4 || chips == 8 ? chips : 0;
 }
 
-// "4x128MB", or each count when the parts come in more than one size that fits the total, "8x64MB or 4x128MB". A size
-// that fits no count of chips is left out, and when none fits, or there's no total, it's "Unknown Chip Config".
+// "4x128MB", or "8x64MB or 4x128MB" when more than one chip size fits the total; "Unknown Chip Config" when none does.
 static void describe_chips(char *text, size_t bytes, uint32_t total_mb, const RamPart *const *parts, uint32_t count)
 {
 	text[0] = 0;
@@ -747,8 +717,7 @@ static void describe_chips(char *text, size_t bytes, uint32_t total_mb, const Ra
 		append(text, bytes, "Unknown Chip Config");
 }
 
-// One part as it is; several as the head and tail they share around what differs, "K4J10324[QD/KE/KG]-HC14", or in
-// full, split by slashes, when they share too little.
+// One part as it is; several as "K4J10324[QD/KE/KG]-HC14", or in full split by slashes when they share too little.
 static void describe_parts(char *text, size_t bytes, const RamPart *const *parts, uint32_t count)
 {
 	const char *const first = parts[0]->part;
@@ -789,15 +758,14 @@ static bool xenon_hwinit(Hwinit hwinit)
 	return hwinit == HWINIT_XENON_08 || hwinit == HWINIT_XENON_0A || hwinit == HWINIT_XENON_B8;
 }
 
-// Whether register 0x14's table applies: hwinit writes no summary, or, its bootloader not read, the board is a Xenon or
-// Zephyr.
+// Whether register 0x14 tells the vendor: hwinit leaves no summary, or the bootloader isn't known and the board is a
+// Xenon or Zephyr.
 static bool emrs_hwinit(Hwinit hwinit, uint32_t board)
 {
 	return hwinit == HWINIT_UNKNOWN ? board == 0 || board == 1 : hwinit != HWINIT_SUMMARY;
 }
 
-// What the extended mode register Xenon's and Zephyr's CBs chose says of the chips, as far as it tells, by the hwinit
-// family that chose it; one not read could be any of them.
+// What register 0x14 says of the chips, given the hwinit that chose it; an unknown one could be any of them.
 static RamTold emrs_vendors(RamFound *ram, Hwinit hwinit)
 {
 	// Zeros, so a stub that reads nothing reads as revision 0.
@@ -853,11 +821,8 @@ static RamTold emrs_vendors(RamFound *ram, Hwinit hwinit)
 	return !sent ? RAM_WRONG : chosen ? RAM_FOUND : RAM_NOT_CHOSEN;
 }
 
-// The chips' vendor and revision from what hwinit left, Falcon's way first: its summary in register 0x20, which the
-// kernel copies. A newer CB_B on an older board leaves one too. Without it, where the bootloader's hwinit writes none,
-// the extended mode register in 0x14. Zephyr's CBs also keep the vendor and revision in register 0x15EC (4569
-// @0421-@0446), but that is the GPU's SCRATCH_REG3, which xam's D3D sets to 0 after each low-priority submission (17559
-// xam FinishExecutingLowPriSubmission, 0x81851378), so it's gone by the time a title runs.
+// The chips' vendor and revision from what hwinit left: the summary in register 0x20 if there is one, or else the
+// extended mode register in 0x14.
 static RamTold find_vendor(uint32_t board, Hwinit hwinit, uint32_t config, uint32_t summary, RamFound *ram)
 {
 	const bool emrs_table = emrs_hwinit(hwinit, board);
@@ -934,7 +899,7 @@ static void describe_ram(Screen *screen, uint32_t board, Hwinit hwinit)
 			}
 		}
 	}
-	// One vendor whose hwinit chose by a single revision, as 4558's family does for Qimonda's 0.
+	// A single vendor whose hwinit chose by one revision, such as Qimonda's 0.
 	const uint32_t chosen_revisions = vendors_named == 1 ? ram.revisions[named_vendor] : 0;
 	const bool one_revision = chosen_revisions && !(chosen_revisions & (chosen_revisions - 1));
 	if (count) {
@@ -999,6 +964,18 @@ static void inquiry_field(char *text, const uint8_t *bytes, size_t count)
 	text[count] = 0;
 }
 
+// The reply's vendor, product and revision: "HL-DT-ST DVD-ROM GDR3120L 0047".
+static void describe_inquiry(char *text, size_t bytes, const uint8_t *reply)
+{
+	char vendor[INQUIRY_VENDOR_BYTES + 1];
+	char product[INQUIRY_PRODUCT_BYTES + 1];
+	char revision[INQUIRY_REVISION_BYTES + 1];
+	inquiry_field(vendor, reply + INQUIRY_VENDOR, INQUIRY_VENDOR_BYTES);
+	inquiry_field(product, reply + INQUIRY_PRODUCT, INQUIRY_PRODUCT_BYTES);
+	inquiry_field(revision, reply + INQUIRY_REVISION, INQUIRY_REVISION_BYTES);
+	(void)snprintf(text, bytes, "%s %s %s", vendor, product, revision);
+}
+
 static void describe_dvd(Screen *screen)
 {
 	_Alignas(4) uint8_t reply[INQUIRY_BYTES] = { 0 };
@@ -1008,13 +985,9 @@ static void describe_dvd(Screen *screen)
 		check("the DVD drive answered INQUIRY as a CD/DVD device", false);
 		return;
 	}
-	char vendor[INQUIRY_VENDOR_BYTES + 1];
-	char product[INQUIRY_PRODUCT_BYTES + 1];
-	char revision[INQUIRY_REVISION_BYTES + 1];
-	inquiry_field(vendor, reply + INQUIRY_VENDOR, INQUIRY_VENDOR_BYTES);
-	inquiry_field(product, reply + INQUIRY_PRODUCT, INQUIRY_PRODUCT_BYTES);
-	inquiry_field(revision, reply + INQUIRY_REVISION, INQUIRY_REVISION_BYTES);
-	add_line(screen, BODY_SCALE, WHITE_ARGB, "DVD: %s %s %s", vendor, product, revision);
+	char drive[LINE_BYTES];
+	describe_inquiry(drive, sizeof drive, reply);
+	add_line(screen, BODY_SCALE, WHITE_ARGB, "DVD: %s", drive);
 	check("the DVD drive answered INQUIRY as a CD/DVD device",
 		(reply[0] & INQUIRY_DEVICE_TYPE_MASK) == DEVICE_TYPE_CD_DVD);
 }
@@ -1038,9 +1011,8 @@ static uint32_t fitted_scale(const Screen *screen, uint32_t scale, uint32_t widt
 	return fitted;
 }
 
-// Text scaled to the display, which is 640 wide on an interlaced output (xsdk:docs/GUIDE.md, "A title's life"), with
-// the bottom pixels above the bottom margin left clear. The gaps between lines shrink if the lines wouldn't fit the
-// height otherwise.
+// Draws the lines scaled to the display, leaving bottom pixels clear above the bottom margin. The gaps between lines
+// shrink if they wouldn't fit otherwise.
 static void draw_lines(const Screen *screen, uint32_t width, uint32_t height, uint32_t bottom)
 {
 	const int32_t margin = (int32_t)(width / MARGIN_FRACTION);
@@ -1063,8 +1035,7 @@ static void draw_lines(const Screen *screen, uint32_t width, uint32_t height, ui
 	}
 }
 
-// The page's controls along the bottom, inside the margins: the page LB turns to at the left, what B and Back do in
-// the middle, and the page RB turns to at the right.
+// The controls along the bottom: LB's page at the left, B/Back in the middle, RB's page at the right.
 static void draw_controls(Page page, uint32_t width, uint32_t height)
 {
 	const uint32_t scale = display_scale(CONTROLS_SCALE, width);
@@ -1103,8 +1074,7 @@ static void end_frame(uint32_t address, uint32_t width, uint32_t height)
 	xsdk_present_end();
 }
 
-// Draws the page and its controls into the next frame; false if no frame came. The information page and the RAM
-// test's are lines, screen's; the temperatures page's chart ends above where the controls start.
+// Draws the page and its controls into the next frame; false if no frame came.
 static bool present_page(Page page, const Screen *screen, const Temperatures *temperatures, uint32_t width,
 	uint32_t height)
 {
@@ -1113,6 +1083,7 @@ static bool present_page(Page page, const Screen *screen, const Temperatures *te
 		return false;
 	switch (page) {
 	case PAGE_RAM_TEST:
+	case PAGE_DETAILS:
 	case PAGE_INFO:
 		draw_lines(screen, width, height,
 			display_scale(CONTROLS_SCALE, width) * XSDK_TEXT_CELL_HEIGHT + LINE_GAP_PIXELS);
@@ -1128,17 +1099,18 @@ static bool present_page(Page page, const Screen *screen, const Temperatures *te
 	return true;
 }
 
-// The pages. LB and RB turn to the page to the left or right, and B and Back end the title, as the dashboard's
-// convention has it at the top; A on the RAM test's page runs the test, as often as it's pressed, and the page keeps
-// the last run's results. A button counts once, when it goes down, and the run holds the frame until it ends. The
-// temperatures page asks the SMC as it turns up, then TEMPERATURE_READS_PER_SECOND times a second.
+// The page loop. LB and RB turn the pages, B or Back exits, and A on the RAM test's page runs the test. A button counts
+// once, when it goes down. The Details page is read the first time it's shown; the temperatures page asks the SMC as
+// it turns up, then TEMPERATURE_READS_PER_SECOND times a second.
 static void run(const Screen *info, uint32_t width, uint32_t height)
 {
 	static Screen ram;
 	static Screen running;
+	static Screen details;
 	static Temperatures temperatures;
 	ram_test_ready(&ram);
 	Page page = PAGE_INFO;
+	bool details_read = false;
 	bool read_due = true;
 	uint32_t read_at = 0;
 	uint32_t runs = 0;
@@ -1163,14 +1135,19 @@ static void run(const Screen *info, uint32_t width, uint32_t height)
 				return;
 			ram_test(&ram, runs);
 		}
-		// The time base's low word comes back round in 86 s, but turning away from the page and back sets read_due.
+		if (page == PAGE_DETAILS && !details_read) {
+			read_details(&details);
+			details_read = true;
+		}
+		// The time base's low word wraps every 86 s; a page change sets read_due, so a long absence still reads at once.
 		if (page == PAGE_TEMPERATURES &&
 			(read_due || time_base() - read_at >= TIME_BASE_HZ / TEMPERATURE_READS_PER_SECOND)) {
 			read_temperatures(&temperatures);
 			read_at = time_base();
 			read_due = false;
 		}
-		if (!present_page(page, page == PAGE_RAM_TEST ? &ram : info, &temperatures, width, height))
+		const Screen *const lines = page == PAGE_RAM_TEST ? &ram : page == PAGE_DETAILS ? &details : info;
+		if (!present_page(page, lines, &temperatures, width, height))
 			return;
 	}
 }

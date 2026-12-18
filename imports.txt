@@ -1,8 +1,7 @@
-# Imports this title needs beyond xsdk's own imports/imports.txt, in its format: library, ordinal, export name, then
-# "variable" for an exported variable. The ordinals are kernel 17559's export table entries (README.md, "Where each
-# line comes from").
+# Kernel exports this title needs beyond xsdk's own: library, ordinal, export name, and "variable" for a variable.
 
 xboxkrnl.exe  0x025  HalReadWritePCISpace
 xboxkrnl.exe  0x029  HalSendSMCMessage
 xboxkrnl.exe  0x156  XboxHardwareInfo           variable
+xboxkrnl.exe  0x244  XeKeysGetKey
 xboxkrnl.exe  0x2AC  HalGetMemoryInformation

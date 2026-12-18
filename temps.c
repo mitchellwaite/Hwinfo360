@@ -1,6 +1,4 @@
-// temps.c: hwinfo360's temperatures page, to the right of the information page. It asks the SMC for its four
-// sensors' readings and draws each as a bar of the font's block elements, from 0 degrees C at the axis to 100 at the
-// top, with its value below. README.md, "Temperatures", says more.
+// temps.c: hwinfo360's temperatures page: the SMC's four sensors as a bar chart from 0 to 100 degrees C.
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -11,14 +9,12 @@
 #include "xsdk/log.h"
 #include "xsdk/text.h"
 
-// Sends the SMC a 16-byte message and, given somewhere for it, waits for its 16-byte reply (17559 0x80067F48;
-// DashLaunch:xkelib/kernel/_kernelext.h).
+// Sends the SMC a 16-byte message and, given a reply buffer, waits for its 16-byte reply.
 void HalSendSMCMessage(const void *message, void *reply);
 
 enum {
-	// The sensor query. The reply starts with its command, then gives each sensor's reading as a little-endian
-	// 16-bit count of 1/256 degrees, CPU, GPU, eDRAM and board (DashLaunch:xkelib/kernel/keSmc.h, smc_query_sensor;
-	// DashLaunch:dll/tasks/tempbcast.c, sendTemp).
+	// The sensor query. The reply starts with its command, then gives the CPU's, GPU's, eDRAM's and board's readings,
+	// each a little-endian 16-bit count of 1/256 degrees.
 	SMC_QUERY_SENSORS = 0x07,
 	SMC_MESSAGE_BYTES = 16,
 	SMC_READINGS = 1,
@@ -33,8 +29,8 @@ enum {
 	LABEL_CELLS = 4,
 	SLOT_CELLS = 10,
 	BAR_CELLS = 4,
-	// The row of the font's 20 its horizontal lines are in, which is also the middle of its digits (U+2500, U+0030;
-	// xsdk:src/text_font.h). A line drawn this far above a row's edge lies along it, just below.
+	// The font's row for horizontal lines, which is also the middle of its digits. A line drawn this far above a row's
+	// edge lies along it.
 	LINE_ROW = 9,
 	// Box drawing and block elements take 3 bytes in UTF-8.
 	GLYPH_BYTES = 3,
@@ -43,8 +39,8 @@ enum {
 	GRID_ARGB = 0xFF34465A,
 };
 
-// The sensors in the reply's order, and the value, in tenths of a degree as shown, over which each one's bar turns
-// yellow (the user); 0 for never.
+// The sensors in the reply's order, and the reading in tenths of a degree above which each bar turns yellow; 0 for
+// never.
 static const struct {
 	const char *name;
 	uint32_t warm_tenths;
@@ -127,8 +123,7 @@ static void draw_chart(const Temperatures *temperatures, int32_t x, int32_t y, u
 	const int32_t axis_x = x + LABEL_CELLS * cell_width;
 	const int32_t bars_x = axis_x + cell_width;
 
-	// A line along each labelled edge: the grid, faint, and at 0 the axis under the bars. The axis (U+2502) turns into
-	// each as U+2510 at the top, U+2524 between and U+2534 at the bottom.
+	// A faint grid line at each label, the axis at 0, and the vertical axis with its ticks.
 	char line[SENSORS * SLOT_CELLS * GLYPH_BYTES + 1];
 	repeat(line, sizeof line, "\u2500", SENSORS * SLOT_CELLS);
 	for (uint32_t row = 0; row <= CHART_ROWS; row += LABEL_ROWS) {

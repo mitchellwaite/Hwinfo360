@@ -1,7 +1,5 @@
-// ramtest.c: hwinfo360's RAM test page, to the left of the information page. Each run logs the memory controller's
-// and the clocks' settings, read from the GPU's registers as the boot left them, and times RAM with the time base on
-// screen: blocks written and read back, single loads, chained line fills, and loads that follow one at another
-// distance. README.md, "The RAM test", says more.
+// ramtest.c: hwinfo360's RAM test page. Each run logs the memory controller's and clocks' settings, then times RAM:
+// blocks written and read back, single loads, chained line fills, and pairs of loads at different distances.
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -17,9 +15,7 @@
 #define COUNT(array) (sizeof(array) / sizeof((array)[0]))
 
 enum {
-	// Where titles see the GPU's registers (xsdk:src/gpu_private.h), and where the kernel reads them (17559
-	// HalpCaptureMemoryInitializeState, 0x80069D04). hwinit has them at 0xE4000000, the base it gives the GPU
-	// (CB_B 16128's hwinit script, @0014).
+	// Where titles see the GPU's registers.
 	GPU_REGISTERS = 0x7FC80000,
 	REGISTER_CONFIG = 0x1C,
 	REGISTER_SUMMARY = 0x20,
@@ -29,33 +25,31 @@ enum {
 	CHANNEL_REGISTERS = 0x2000,
 	CHANNEL_STRIDE = 0x100,
 	CHANNELS = 2,
-	// The settings in 0x2C that hwinit picks two PLLs' values by (@00AA: bits 4-6; @02E6: bits 0-3).
+	// The fields of 0x2C that hwinit picks two PLLs' values by.
 	CLOCKS_FIRST_SHIFT = 4,
 	CLOCKS_FIRST_MASK = 0x7,
 	CLOCKS_SECOND_MASK = 0xF,
 };
 
-// hwinit's copies of what it set (CB_B 16128): 0x10 and 0x14 the mode registers it last sent (@03A5, @03A9), 0x1C
-// and 0x20 what HalGetMemoryInformation returns, 0x24 its error code, 0 for none (@08E9), and 0x2C the clock settings
-// the SMC gave it (@005D). The kernel copies all of these at boot.
+// hwinit's notes of what it set: 0x10 and 0x14 the mode registers it last sent, 0x1C and 0x20 what
+// HalGetMemoryInformation returns, 0x24 its error code (0 for none), and 0x2C the clock settings from the SMC.
 static const uint16_t boot_registers[] = { 0x10, 0x14, 0x18, 0x1C, 0x20, 0x24, 0x28, 0x2C };
-// The rest of what the kernel copies as the memory's initial state (0x80069D00).
+// The rest of what the kernel saves as the memory's initial state.
 static const uint16_t kernel_registers[] = { 0x1600, 0x1604, 0x1608, 0x160C, 0x1610, 0x1614, 0x1618, 0x161C };
 
-// The PLLs hwinit sets, each through a control register and a divider register (its routine at @0D05).
+// The PLLs hwinit sets, each through a control register and a divider register.
 typedef struct {
 	uint16_t control;
 	uint16_t divider;
 } Pll;
 
 static const Pll plls[] = { { 0x248, 0x210 }, { 0x28C, 0x284 }, { 0x218, 0x244 } };
-// Other registers hwinit sets memory up with (0x1A4 @0019, 0x208 @02D7, 0x288 @1019, 0x2A4 @0250, 0x2800 @00A7).
+// Other registers hwinit sets memory up with.
 static const uint16_t control_registers[] = { 0x1A4, 0x208, 0x288, 0x2A4, 0x2800, 0x2804 };
-// Each channel's settings hwinit gives fixed values (@0381-@039B)...
+// Each channel's settings hwinit gives fixed values...
 static const uint8_t channel_settings[] = { 0x04, 0x08, 0x0C, 0x10, 0x14, 0x18, 0x1C, 0x20, 0x24, 0x28, 0x6C, 0x94,
 	0xC8 };
-// ...and those it works out by training. Its command (0x00), mode register (0x2C) and data (0x30, 0x34) registers
-// aren't read.
+// ...and those it works out by training.
 static const uint8_t channel_trained[] = { 0x80, 0x84, 0x88, 0x8C, 0x90, 0x9C, 0xA0, 0xA4, 0xC0, 0xC4 };
 
 enum {
@@ -193,7 +187,7 @@ typedef struct {
 
 static const Block blocks[] = {
 	{ "4KB", 4096, PAGE_READWRITE },
-	// MEM_LARGE_PAGES asks MmAllocatePhysicalMemoryEx for 64 KB pages (xsdk:include/xsdk/kernel.h).
+	// MEM_LARGE_PAGES asks for 64 KB pages.
 	{ "64KB", 65536, PAGE_READWRITE | MEM_LARGE_PAGES },
 };
 
@@ -247,8 +241,8 @@ static uint32_t median_ns(uint32_t *ticks, uint32_t count)
 	return ticks_to_ns(ticks[count / 2]);
 }
 
-// The mean of the middle half, for single loads of a few ticks: an interrupt in a few samples doesn't move it, and
-// since a load starts anywhere within a tick, it's finer than one tick.
+// The mean of the middle half, for single loads of a few ticks: it ignores the odd interrupt, and resolves less than a
+// tick.
 static uint32_t typical_ns(uint32_t *ticks, uint32_t count)
 {
 	sort(ticks, count);
@@ -287,9 +281,8 @@ static uint32_t rate_mb(uint32_t bytes, uint32_t ns)
 	return ns ? (uint32_t)((uint64_t)bytes * RATE_SCALE / ns) : 0;
 }
 
-// A different word at each address and in each run, so that a stuck or swapped address line, or a write that didn't
-// reach RAM, reads back wrong. Within a run no two words are the same: xor and multiplying by an odd number each map
-// different words to different words.
+// A different word at each address and in each run, so a stuck or swapped address line, or a write that didn't reach
+// RAM, reads back wrong.
 static uint32_t pattern(uint32_t index, uint32_t run)
 {
 	return (index ^ run * 0x632BE5ABu) * 0x9E3779B9u ^ 0xA5A5A5A5u;
@@ -318,8 +311,7 @@ static uint32_t flushed_load_ticks(const uint32_t *word)
 	return load_ticks(word);
 }
 
-// Ticks to write the word's line back to RAM once it's dirty. The word is stored with the value it holds, so the data
-// stays as written.
+// Ticks to write the word's line back to RAM once it's dirty. The word keeps its value.
 static uint32_t write_back_ticks(uint32_t *word)
 {
 	volatile uint32_t *const target = word;
@@ -338,7 +330,7 @@ static void time_block(const Block *block, uint32_t *words, BlockTimes *times)
 	uint32_t reads[BLOCK_RUNS];
 	for (uint32_t run = 0; run < BLOCK_RUNS; run++) {
 		flush_lines(words, block->bytes);
-		// The stores miss the caches, so this takes in reading each line in for them as well as writing it out.
+		// The stores miss the caches, so this includes reading each line in as well as writing it out.
 		const uint32_t start = time_base();
 		for (uint32_t i = 0; i < count; i++)
 			words[i] = pattern(i, run);
@@ -396,9 +388,8 @@ static uint32_t link_chain(uint8_t *big, uint32_t *random)
 	return chain_offsets[chain_order[0]];
 }
 
-// Ticks to follow the chain once round from start. Each load's address is the one before's value, so the line fills
-// happen one after another. A value read back wrong is kept inside the block, on a line; *end is where the chain
-// ended, start if every link read back right.
+// Ticks to follow the chain once round from start. Each load's address is the previous load's value, so the line fills
+// happen one at a time. A bad link is kept inside the block; *end is where the chain ended, start if all were right.
 static uint32_t chase_ticks(const uint8_t *big, uint32_t start, uint32_t *end)
 {
 	uint32_t offset = start;
